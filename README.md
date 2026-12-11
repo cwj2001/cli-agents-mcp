@@ -1,21 +1,24 @@
 # cli-agents-mcp
 
-Lean, zero-bloat async MCP servers for orchestrating terminal coding agent CLIs (**`omp`**, **`codex`**, and future **`opencode`** / **`pi`**) from Antigravity (`agy`) or any MCP client.
+Lean, zero-bloat async MCP servers for orchestrating terminal coding agent CLIs (**`omp`**, **`codex`**, **`pi`**, **`opencode`**) from Antigravity (`agy`) or any MCP client.
 
 ## Design Principles
 
 - **One repo, one independent MCP server per CLI**: enable/disable each CLI independently in `mcp_config.json` with lazy loading so unused CLIs cost zero schema tokens.
-- **No lowest-common-denominator abstraction**: `runtime.py` shares only process/streaming/watchdog/persistence primitives; each CLI keeps its exact native controls (`omp` thinking/preset/read_only/max_cost/restore, `codex` reasoning_effort/sandbox/worktree/review/output_schema).
+- **No lowest-common-denominator abstraction**: `runtime.py` shares only process/streaming/watchdog/persistence primitives; each CLI keeps its exact native controls (`omp` thinking/preset/read_only/max_cost/restore, `codex` reasoning_effort/sandbox/worktree/review/output_schema, `pi` thinking/read_only/tools/offline/fork, `opencode` model#variant/agent/read_only/worktree/files/fork).
 - **Zero prompt bloat**: passes `prompt` verbatim via stdin (no wrapper prompts), strips raw JSONL / encrypted thinking signatures from returned telemetry.
 - **Idle-liveness over hard timeout**: keeps running as long as events/stderr arrive; only triggers `stalled` after `idle_timeout_sec` of silence while preserving session/thread IDs for resume.
+- **Hard recursion guard**: `CLI_AGENTS_MCP_CALL_CHAIN` and `CLI_AGENTS_MCP_MAX_DEPTH` (default `2`, with `/proc` ancestor fallback) block cyclic or overly deep nested CLI calls across all adapters.
 
 ## Layout
 
 ```text
 src/cli_agents_mcp/
-├── runtime.py      # Shared safe line reader, idle watchdog helpers, process-group kill, atomic JSON
+├── runtime.py      # Shared safe line reader, idle watchdog helpers, pidfd kill, recursion guard, atomic JSON
 ├── omp/            # python3 -m cli_agents_mcp.omp
-└── codex/          # python3 -m cli_agents_mcp.codex
+├── codex/          # python3 -m cli_agents_mcp.codex
+├── pi/             # python3 -m cli_agents_mcp.pi
+└── opencode/       # python3 -m cli_agents_mcp.opencode
 ```
 
 ## Tools
@@ -36,6 +39,22 @@ src/cli_agents_mcp/
 - `codex_status` — live telemetry or job list
 - `codex_resume` — continue an existing `thread_id` (`codex exec resume`)
 - `codex_cancel` — clean process-group termination while keeping `thread_id`
+
+### `pi` (`python3 -m cli_agents_mcp.pi`)
+- `pi_models` — compact model selectors from `pi --offline --list-models`, thinking levels (`off..max`), and non-secret `settings.json` defaults
+- `pi_start` — non-blocking `pi -p --mode json` run (`model`, `thinking`, `read_only`, `tools`, `exclude_tools`, `no_mcp`, `no_extensions`, `offline`, `idle_timeout_sec`)
+- `pi_wait` — event-driven wait with live MCP progress updates
+- `pi_status` — live telemetry or job list
+- `pi_resume` — continue (`mode="continue"`), restore (`mode="restore"`), or fork (`mode="fork"`) a session
+- `pi_cancel` — clean process-group termination while keeping session files
+
+### `opencode` (`python3 -m cli_agents_mcp.opencode`)
+- `opencode_models` — compact `provider/model` selectors from `opencode models --standalone` and non-secret config defaults
+- `opencode_start` — non-blocking `opencode run --standalone --format json` run (`model`, `variant`, `agent`, `read_only` -> `plan`, `auto_approve`, `worktree`, `files`, `idle_timeout_sec`)
+- `opencode_wait` — event-driven wait with live MCP progress updates
+- `opencode_status` — live telemetry or job list
+- `opencode_resume` — continue (`mode="continue"`) or fork (`mode="fork"`) an existing `session_id`
+- `opencode_cancel` — clean process-group termination while keeping `session_id`
 
 ## Antigravity (`agy`) Configuration
 
@@ -66,6 +85,30 @@ Add to `~/.gemini/config/mcp_config.json`:
       "timeoutSeconds": -1,
       "tools": {
         "codex_wait": { "background": "always" }
+      }
+    },
+    "pi": {
+      "command": "/home/dev/.local/share/mise/installs/python/latest/bin/python3",
+      "args": ["-m", "cli_agents_mcp.pi"],
+      "env": {
+        "PYTHONPATH": "/home/dev/workspace/agy/cli-agents-mcp/src",
+        "PI_BIN": "/home/dev/.local/share/mise/installs/node/latest/bin/pi"
+      },
+      "timeoutSeconds": -1,
+      "tools": {
+        "pi_wait": { "background": "always" }
+      }
+    },
+    "opencode": {
+      "command": "/home/dev/.local/share/mise/installs/python/latest/bin/python3",
+      "args": ["-m", "cli_agents_mcp.opencode"],
+      "env": {
+        "PYTHONPATH": "/home/dev/workspace/agy/cli-agents-mcp/src",
+        "OPENCODE_BIN": "/home/dev/.opencode/bin/opencode"
+      },
+      "timeoutSeconds": -1,
+      "tools": {
+        "opencode_wait": { "background": "always" }
       }
     }
   }
