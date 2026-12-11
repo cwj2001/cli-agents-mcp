@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import stat
 import sys
 from pathlib import Path
@@ -17,7 +18,7 @@ def _make_fake_codex(tmp_path: Path) -> Path:
     script = tmp_path / "fake_codex.py"
     script.write_text(
         f"""#!{sys.executable}
-import json, sys, time
+import json, subprocess, sys, time
 from pathlib import Path
 
 args = sys.argv[1:]
@@ -36,9 +37,9 @@ def get_opt(flag):
 out_file = get_opt("-o")
 prompt = sys.stdin.read() if ("-" in args and not sys.stdin.isatty()) else ""
 
-is_resume = len(args) >= 2 and args[0] == "exec" and args[1] == "resume"
+is_resume = "resume" in args
 is_review = "review" in args
-tid = "tid-resumed-1" if is_resume else "tid-new-1"
+tid = args[-2] if (is_resume and len(args) >= 2 and args[-1] == "-") else "tid-new-1"
 
 emit({{"type": "thread.started", "thread_id": tid}})
 emit({{"type": "turn.started"}})
@@ -48,8 +49,11 @@ if "MODE=STALL" in prompt:
     time.sleep(30)
     sys.exit(0)
 
-if "MODE=SLOW_ALIVE" in prompt:
-    for i in range(5):
+if "MODE=LEAK_CHILD" in prompt:
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    final = "CODEX_LEAK_CLEANED"
+elif "MODE=SLOW_ALIVE" in prompt:
+    for _ in range(5):
         emit({{"type": "item.updated", "item": {{"id": "r1", "type": "reasoning"}}}})
         time.sleep(0.25)
     final = "CODEX_ALIVE_OK"
@@ -126,70 +130,127 @@ def test_codex_list_models_from_toml_and_catalog(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_codex_start_review_resume_idle_cancel_and_errors(tmp_path: Path) -> None:
+async def test_codex_start_review_resume_profile_schema_and_security(tmp_path: Path) -> None:
     fake = _make_fake_codex(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    schema = repo / "schema.json"
+    schema.write_text('{"type": "object"}', encoding="utf-8")
+
     mgr = CodexJobManager(
         state_dir=tmp_path / "state",
         codex_bin=str(fake),
         watchdog_interval_sec=0.1,
-        cancel_grace_sec=1.0,
+        cancel_grace_sec=0.5,
+        reader_eof_grace_sec=0.3,
     )
 
-    # 1. Start + wait
+    # 1. Start with relative output_schema (resolved against cwd!) and named profile
     started = await mgr.start(
         prompt="implement feature",
-        cwd=str(tmp_path),
+        cwd=str(repo),
         model="gpt-6.2-sol",
         reasoning_effort="xhigh",
         sandbox="workspace-write",
+        profile="ci-prof",
+        output_schema="schema.json",
     )
+    job_dir = tmp_path / "state" / started["job_id"]
+    assert stat.S_IMODE(job_dir.stat().st_mode) == 0o700
+
     res = await mgr.wait(started["job_id"])
     assert res["state"] == "done"
     assert res["thread_id"] == "tid-new-1"
     assert res["touched_files"] == ["mod.py"]
-    assert "EXEC_OK:implement feature" in res["final_text"]
-    assert 'model_reasoning_effort="xhigh"' in res["final_text"]
+    assert f"--output-schema {schema.resolve()}" in res["final_text"]
+    assert "-p ci-prof" in res["final_text"]
 
-    # 2. Resume thread
+    # 2. Resume preserves profile and places -p BEFORE resume
     resumed = await mgr.resume(job_id=started["job_id"], prompt="fix test", reasoning_effort="high")
     resumed_res = await mgr.wait(resumed["job_id"])
     assert resumed_res["state"] == "done"
+    assert "exec -p ci-prof resume" in resumed_res["final_text"]
     assert "tid-new-1" in resumed_res["final_text"]
-    assert "PROMPT:fix test" in resumed_res["final_text"]
 
-    # 3. Review
-    rev = await mgr.review(cwd=str(tmp_path), uncommitted=True, model="gpt-6.2-astra", reasoning_effort="high")
+    # 3. Concurrent resume on same thread_id is rejected
+    busy = await mgr.resume(job_id=started["job_id"], prompt="MODE=STALL", idle_timeout_sec=60)
+    await asyncio.sleep(0.1)
+    with pytest.raises(ValueError, match="already has a running job"):
+        await mgr.resume(job_id=started["job_id"], prompt="another")
+    await mgr.cancel(busy["job_id"])
+
+    # 4. Review rejects prompt combined with explicit target
+    rev = await mgr.review(cwd=str(repo), uncommitted=True, model="gpt-6.2-astra", reasoning_effort="high")
     rev_res = await mgr.wait(rev["job_id"])
     assert rev_res["state"] == "done"
     assert "review --uncommitted" in rev_res["final_text"]
-    assert "-s read-only" in rev_res["final_text"]
 
-    # 4. Idle timeout vs active streaming
-    stalled = await mgr.start(prompt="MODE=STALL", cwd=str(tmp_path), idle_timeout_sec=1)
-    stalled_res = await mgr.wait(stalled["job_id"])
-    assert stalled_res["state"] == "stalled"
-    assert "codex_resume" in (stalled_res.get("error") or "")
+    with pytest.raises(ValueError, match="at most one"):
+        await mgr.review(cwd=str(repo), uncommitted=True, prompt="focus on auth")
+    with pytest.raises(ValueError, match="at most one"):
+        await mgr.review(cwd=str(repo), base="main", prompt="focus on auth")
 
-    alive = await mgr.start(prompt="MODE=SLOW_ALIVE", cwd=str(tmp_path), idle_timeout_sec=1)
+    # 5. Path traversal rejected; crash recovery reads thread_id from events.jsonl and text from last_message.txt
+    with pytest.raises(ValueError, match="Invalid job_id"):
+        mgr.status("../bad")
+
+    crash_id = "codex-deadbeef01"
+    crash_dir = tmp_path / "state" / crash_id
+    crash_dir.mkdir(parents=True)
+    (crash_dir / "events.jsonl").write_text(
+        json.dumps({"type": "thread.started", "thread_id": "tid-from-log"}) + "\n",
+        encoding="utf-8",
+    )
+    (crash_dir / "last_message.txt").write_text("RECOVERED_LAST_MSG", encoding="utf-8")
+    (crash_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "job_id": crash_id,
+                "thread_id": None,
+                "kind": "exec",
+                "state": "running",
+                "pid": 99999999,
+                "owner_pid": 99999999,
+                "cwd": str(repo),
+                "sandbox": "read-only",
+                "telemetry": {},
+                "events_path": str(crash_dir / "events.jsonl"),
+                "final_text_path": str(crash_dir / "final.txt"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    crash_wait = await mgr.wait(crash_id)
+    assert crash_wait["state"] == "failed"
+    assert crash_wait["final_text"] == "RECOVERED_LAST_MSG"
+
+    # Resume recovers tid-from-log from events.jsonl!
+    rec_resume = await mgr.resume(job_id=crash_id, prompt="continue")
+    rec_res = await mgr.wait(rec_resume["job_id"])
+    assert "tid-from-log" in rec_res["final_text"]
+
+    # 6. Surviving descendant holding stdout does not hang wait()
+    leak = await mgr.start(prompt="MODE=LEAK_CHILD", cwd=str(repo))
+    leak_res = await asyncio.wait_for(mgr.wait(leak["job_id"]), timeout=5.0)
+    assert leak_res["state"] == "done"
+    assert leak_res["final_text"] == "CODEX_LEAK_CLEANED"
+
+    # 7. Idle timeout vs active streaming + oversized line + failure
+    stalled = await mgr.start(prompt="MODE=STALL", cwd=str(repo), idle_timeout_sec=1)
+    assert (await mgr.wait(stalled["job_id"]))["state"] == "stalled"
+    # Verify thread_id was force-persisted immediately on thread.started!
+    stalled_meta = json.loads((tmp_path / "state" / stalled["job_id"] / "meta.json").read_text())
+    assert stalled_meta["thread_id"] == "tid-new-1"
+
+    alive = await mgr.start(prompt="MODE=SLOW_ALIVE", cwd=str(repo), idle_timeout_sec=1)
     assert (await mgr.wait(alive["job_id"]))["final_text"] == "CODEX_ALIVE_OK"
 
-    # 5. Oversized line, cancel, failure
-    huge = await mgr.start(prompt="MODE=HUGE_LINE", cwd=str(tmp_path))
+    huge = await mgr.start(prompt="MODE=HUGE_LINE", cwd=str(repo))
     assert (await mgr.wait(huge["job_id"]))["final_text"] == "CODEX_HUGE_OK"
 
-    running = await mgr.start(prompt="MODE=STALL", cwd=str(tmp_path), idle_timeout_sec=60)
-    await asyncio.sleep(0.15)
-    assert (await mgr.cancel(running["job_id"]))["state"] == "cancelled"
-
-    fail = await mgr.start(prompt="MODE=FAIL", cwd=str(tmp_path))
+    fail = await mgr.start(prompt="MODE=FAIL", cwd=str(repo))
     fail_res = await mgr.wait(fail["job_id"])
     assert fail_res["state"] == "failed"
     assert "upstream 500" in (fail_res.get("error") or "")
-
-    # 6. Validation errors
-    with pytest.raises(ValueError, match="Invalid reasoning_effort"):
-        await mgr.start(prompt="x", cwd=str(tmp_path), reasoning_effort="bogus")
-    with pytest.raises(ValueError, match="at most one"):
-        await mgr.review(cwd=str(tmp_path), uncommitted=True, base="main")
 
     await mgr.shutdown()

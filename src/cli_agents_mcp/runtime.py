@@ -5,17 +5,26 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import signal
-from collections.abc import Awaitable, Callable
+import tempfile
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 DEFAULT_IDLE_TIMEOUT_SEC = 600
-DEFAULT_STREAM_LIMIT = 16 * 1024 * 1024  # 16 MiB before safe chunk draining
+DEFAULT_STREAM_LIMIT = 16 * 1024 * 1024  # 16 MiB cap per parsed JSONL line
+STDERR_MAX_LINE_BYTES = 16 * 1024
 FINAL_TEXT_INLINE_LIMIT = 32_000
 STDERR_TAIL_LIMIT = 15
+MAX_CACHED_TERMINAL_JOBS = 50
+PROGRESS_CALLBACK_TIMEOUT_SEC = 2.0
+READER_EOF_GRACE_SEC = 2.0
 TERMINAL_STATES = {"done", "failed", "stalled", "cancelled", "cost_limit"}
+
+JOB_ID_RE = re.compile(r"^[a-z]+-[0-9a-f]{6,32}$")
 
 ProgressCallback = Callable[[int, str], Awaitable[None]]
 
@@ -53,34 +62,73 @@ def resolve_binary(
     env_var: str | None = None,
     fallback_paths: tuple[Path, ...] = (),
 ) -> str:
-    """Resolve an external CLI binary even under a minimal non-login PATH."""
-    if explicit:
-        return explicit
-    if env_var:
-        env_bin = os.environ.get(env_var)
-        if env_bin:
-            return env_bin
+    """Resolve an external CLI binary to an absolute path even under a minimal PATH."""
+    candidate_str = explicit or (os.environ.get(env_var) if env_var else None)
+    if candidate_str:
+        has_sep = os.sep in candidate_str or (os.altsep is not None and os.altsep in candidate_str)
+        if has_sep or Path(candidate_str).is_absolute():
+            resolved = Path(candidate_str).expanduser().resolve()
+            if resolved.is_file() and os.access(resolved, os.X_OK):
+                return str(resolved)
+            raise FileNotFoundError(f"Configured '{name}' binary is not executable: {resolved}")
+        found_override = shutil.which(candidate_str)
+        if found_override:
+            return str(Path(found_override).resolve())
+        for fallback in fallback_paths:
+            if fallback.name == candidate_str and fallback.is_file() and os.access(fallback, os.X_OK):
+                return str(fallback.resolve())
+        raise FileNotFoundError(f"Could not resolve '{candidate_str}' on server PATH.")
+
     found = shutil.which(name)
     if found:
-        return found
-    for candidate in fallback_paths:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
+        return str(Path(found).resolve())
+    for fallback in fallback_paths:
+        if fallback.is_file() and os.access(fallback, os.X_OK):
+            return str(fallback.resolve())
     hint = f" Set {env_var} or ensure it is on PATH." if env_var else ""
     raise FileNotFoundError(f"Could not locate '{name}' binary.{hint}")
 
 
 def build_child_env(extra_bin_dirs: tuple[str, ...] = ()) -> dict[str, str]:
-    """Preserve environment while ensuring key binary directories are on PATH."""
+    """Preserve environment while prepending only absolute binary directories to PATH."""
     env = dict(os.environ)
     path_parts = env.get("PATH", "").split(os.pathsep) if env.get("PATH") else []
     prepend: list[str] = []
-    for d in (*extra_bin_dirs, str(Path.home() / ".local" / "bin")):
-        if d and d not in path_parts and d not in prepend:
+    for raw_dir in (*extra_bin_dirs, str(Path.home() / ".local" / "bin")):
+        if not raw_dir:
+            continue
+        p = Path(raw_dir)
+        if not p.is_absolute():
+            continue
+        d = str(p)
+        if d not in path_parts and d not in prepend:
             prepend.append(d)
     if prepend:
         env["PATH"] = os.pathsep.join([*prepend, *path_parts]) if path_parts else os.pathsep.join(prepend)
     return env
+
+
+def ensure_private_dir(path: Path) -> Path:
+    """Create a directory with 0700 permissions (owner-only access)."""
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    return path
+
+
+def resolve_job_dir(state_dir: Path, job_id: str, expected_prefix: str | None = None) -> Path:
+    """Validate job_id strictly and ensure the resulting path stays inside state_dir."""
+    if not isinstance(job_id, str) or not JOB_ID_RE.match(job_id):
+        raise ValueError(f"Invalid job_id format: {job_id!r}")
+    if expected_prefix and not job_id.startswith(f"{expected_prefix}-"):
+        raise ValueError(f"Invalid job_id prefix for {expected_prefix}: {job_id!r}")
+    root = state_dir.resolve()
+    candidate = (root / job_id).resolve()
+    if candidate.parent != root:
+        raise ValueError(f"job_id escapes state_dir: {job_id!r}")
+    return candidate
 
 
 def is_pid_alive(pid: int | None) -> bool:
@@ -95,61 +143,175 @@ def is_pid_alive(pid: int | None) -> bool:
         return True
 
 
-async def read_line_safe(stream: asyncio.StreamReader) -> bytes:
-    """Read one newline-terminated line of arbitrary length without LimitOverrunError."""
-    chunks: list[bytes] = []
-    while True:
-        try:
-            chunk = await stream.readuntil(b"\n")
-            chunks.append(chunk)
-            return b"".join(chunks)
-        except asyncio.IncompleteReadError as exc:
-            chunks.append(exc.partial)
-            return b"".join(chunks)
-        except asyncio.LimitOverrunError as exc:
-            chunk = await stream.readexactly(exc.consumed)
-            chunks.append(chunk)
-
-
-async def terminate_process_group(proc: asyncio.subprocess.Process, grace_sec: float = 5.0) -> None:
-    """Gracefully terminate a process group (SIGTERM -> grace -> SIGKILL)."""
-    if proc.returncode is not None:
-        return
-    pid = proc.pid
+def _is_pgid_alive(pgid: int) -> bool:
+    if pgid <= 0:
+        return False
     try:
-        os.killpg(pid, signal.SIGTERM)
+        os.killpg(pgid, 0)
+        return True
     except ProcessLookupError:
-        return
+        return False
     except PermissionError:
+        return True
+
+
+async def iter_stream_lines(
+    stream: asyncio.StreamReader,
+    *,
+    raw_file: IO[bytes] | None = None,
+    on_activity: Callable[[], None] | None = None,
+    max_line_bytes: int = DEFAULT_STREAM_LIMIT,
+    split_cr: bool = False,
+) -> AsyncIterator[bytes]:
+    """Stream chunks, update activity on every byte receipt, spool raw bytes, and yield bounded lines."""
+    buf = bytearray()
+    overflow = False
+
+    while True:
+        chunk = await stream.read(65536)
+        if not chunk:
+            break
+        if on_activity is not None:
+            on_activity()
+        if raw_file is not None:
+            try:
+                raw_file.write(chunk)
+                raw_file.flush()
+            except OSError:
+                pass
+
+        data = chunk.replace(b"\r", b"\n") if split_cr else chunk
+        start = 0
+        while True:
+            nl = data.find(b"\n", start)
+            if nl == -1:
+                rem = data[start:]
+                if not overflow:
+                    if len(buf) + len(rem) > max_line_bytes:
+                        overflow = True
+                        buf.clear()
+                    else:
+                        buf.extend(rem)
+                break
+            part = data[start:nl]
+            start = nl + 1
+            if overflow:
+                overflow = False
+                buf.clear()
+                continue
+            if len(buf) + len(part) > max_line_bytes:
+                buf.clear()
+                continue
+            buf.extend(part)
+            yield bytes(buf)
+            buf.clear()
+
+    if buf and not overflow:
+        yield bytes(buf)
+
+
+async def terminate_pgid(
+    pgid: int,
+    *,
+    proc: asyncio.subprocess.Process | None = None,
+    grace_sec: float = 5.0,
+) -> None:
+    """Terminate an entire process group (SIGTERM -> grace -> SIGKILL), including surviving children."""
+    if pgid <= 0 and (proc is None or proc.returncode is not None):
+        return
+
+    sent_sigterm = False
+    if pgid > 0:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+            sent_sigterm = True
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            pass
+
+    if not sent_sigterm and proc is not None and proc.returncode is None:
         try:
             proc.terminate()
         except ProcessLookupError:
+            pass
+
+    deadline = time.monotonic() + max(0.0, grace_sec)
+    while True:
+        proc_done = proc is None or proc.returncode is not None
+        group_gone = pgid <= 0 or not _is_pgid_alive(pgid)
+        if proc_done and group_gone:
             return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if not proc_done and proc is not None:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=min(0.1, remaining))
+            except TimeoutError:
+                pass
+        else:
+            await asyncio.sleep(min(0.1, remaining))
 
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=grace_sec)
-        return
-    except TimeoutError:
-        pass
-
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        return
-    except PermissionError:
+    if pgid > 0:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+    elif proc is not None and proc.returncode is None:
         try:
             proc.kill()
         except ProcessLookupError:
-            return
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=3.0)
-    except TimeoutError:
-        pass
+            pass
+
+    if proc is not None and proc.returncode is None:
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=3.0)
+        except TimeoutError:
+            pass
+
+
+async def drain_readers_after_exit(
+    pgid: int,
+    reader_tasks: list[asyncio.Task[Any]],
+    *,
+    eof_grace_sec: float = READER_EOF_GRACE_SEC,
+    kill_grace_sec: float = 1.0,
+) -> None:
+    """Wait briefly for stdout/stderr EOF; escalate against surviving descendants holding pipes open."""
+    if not reader_tasks:
+        return
+    done, pending = await asyncio.wait(reader_tasks, timeout=eof_grace_sec)
+    if not pending:
+        for t in done:
+            t.exception() if not t.cancelled() else None
+        return
+
+    await terminate_pgid(pgid, proc=None, grace_sec=kill_grace_sec)
+    _, still_pending = await asyncio.wait(pending, timeout=eof_grace_sec)
+    for t in still_pending:
+        t.cancel()
+    await asyncio.gather(*reader_tasks, return_exceptions=True)
 
 
 def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    """Atomically write JSON via a sibling temporary file."""
+    """Atomically write JSON via a unique temporary file in the same directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise

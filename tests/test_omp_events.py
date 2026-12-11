@@ -44,7 +44,7 @@ def test_full_event_lifecycle_and_strips_thinking_blobs() -> None:
         t0,
     )
     assert m == "tool_start edit: src/app.py"
-    assert tel.touched_files == ["src/app.py"]
+    assert tel.touched_files == []
 
     m = tel.apply_event(
         {"type": "tool_execution_end", "toolCallId": "tc-1", "toolName": "edit", "isError": False},
@@ -52,6 +52,7 @@ def test_full_event_lifecycle_and_strips_thinking_blobs() -> None:
         t0,
     )
     assert m == "tool_end edit (ok, 1.0s)"
+    assert tel.touched_files == ["src/app.py"]
     assert not tel.active_tools
 
     tel.apply_event(
@@ -143,3 +144,31 @@ def test_recent_events_ring_buffer_and_arg_summary() -> None:
     assert len(tel.recent_events) == RECENT_EVENT_LIMIT
     assert tel.touched_files == []
     assert summarize_tool_args("bash", {"command": "pytest -q\n  tests/"}) == "pytest -q tests/"
+
+
+def test_failed_edit_not_recorded_as_touched_file() -> None:
+    tel = OmpTelemetry()
+    tel.apply_event(
+        {"type": "tool_execution_start", "toolCallId": "e1", "toolName": "edit", "args": {"path": "missing.py"}},
+        1.0,
+        0.0,
+    )
+    assert tel.touched_files == []
+    tel.apply_event(
+        {"type": "tool_execution_end", "toolCallId": "e1", "toolName": "edit", "isError": True},
+        1.5,
+        0.0,
+    )
+    assert tel.touched_files == []
+
+    tel.apply_event(
+        {"type": "tool_execution_start", "toolCallId": "e2", "toolName": "edit", "args": {"path": "ok.py"}},
+        2.0,
+        0.0,
+    )
+    tel.apply_event(
+        {"type": "tool_execution_end", "toolCallId": "e2", "toolName": "edit", "isError": False},
+        2.5,
+        0.0,
+    )
+    assert tel.touched_files == ["ok.py"]

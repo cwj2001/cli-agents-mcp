@@ -29,6 +29,16 @@ def summarize_tool_args(tool_name: str, args: Any) -> str:
     return truncate_text(f"{first_k}={args[first_k]}", TOOL_ARG_SUMMARY_LIMIT)
 
 
+def _extract_mutated_path(args: Any) -> str | None:
+    if not isinstance(args, dict):
+        return None
+    for key in ("path", "file_path", "file", "target"):
+        val = args.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return None
+
+
 def extract_text_from_content(content: Any) -> str:
     """Extract plain assistant text from an omp message content array, skipping thinking blobs."""
     if isinstance(content, str):
@@ -63,6 +73,7 @@ class ActiveTool:
     summary: str
     started_at: float
     last_update_at: float
+    mutated_path: str | None = None
 
 
 @dataclass
@@ -91,15 +102,6 @@ class OmpTelemetry:
 
     def _record_event(self, elapsed_sec: float, label: str) -> None:
         self.recent_events.append(f"[{elapsed_sec:.0f}s] {label}")
-
-    def _record_touched_file(self, args: Any) -> None:
-        if not isinstance(args, dict):
-            return
-        for key in ("path", "file_path", "file", "target"):
-            val = args.get(key)
-            if isinstance(val, str) and val and val not in self.touched_files:
-                self.touched_files.append(val)
-                return
 
     def apply_event(self, ev: dict[str, Any], now: float, started_at: float) -> str | None:
         """Apply one parsed JSONL event. Returns a short milestone message when noteworthy."""
@@ -169,6 +171,7 @@ class OmpTelemetry:
             tool_name = str(ev.get("toolName") or "tool")
             args = ev.get("args")
             summary = summarize_tool_args(tool_name, args)
+            mutated = _extract_mutated_path(args) if tool_name in FILE_MUTATING_TOOLS else None
             self.tool_calls_count += 1
             self.phase = f"tool:{tool_name}"
             self.active_tools[call_id] = ActiveTool(
@@ -177,9 +180,8 @@ class OmpTelemetry:
                 summary=summary,
                 started_at=now,
                 last_update_at=now,
+                mutated_path=mutated,
             )
-            if tool_name in FILE_MUTATING_TOOLS:
-                self._record_touched_file(args)
             label = f"tool_start {tool_name}" + (f": {summary}" if summary else "")
             self._record_event(elapsed, label)
             return label
@@ -195,7 +197,11 @@ class OmpTelemetry:
             tool_name = str(ev.get("toolName") or "tool")
             active = self.active_tools.pop(call_id, None)
             dur = (now - active.started_at) if active else 0.0
-            status = "err" if ev.get("isError") else "ok"
+            is_error = bool(ev.get("isError"))
+            if not is_error and active and active.mutated_path:
+                if active.mutated_path not in self.touched_files:
+                    self.touched_files.append(active.mutated_path)
+            status = "err" if is_error else "ok"
             label = f"tool_end {tool_name} ({status}, {dur:.1f}s)"
             self._record_event(elapsed, label)
             if not self.active_tools:
