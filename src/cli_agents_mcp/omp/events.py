@@ -6,7 +6,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..runtime import safe_float, safe_int, truncate_text
+from ..runtime import safe_float, safe_int, sanitize_utf8_text, truncate_text
 
 RECENT_EVENT_LIMIT = 12
 TEXT_PREVIEW_LIMIT = 240
@@ -164,7 +164,7 @@ def _extract_paths_from_result(result: Any, *, is_resolve: bool = False) -> tupl
 def extract_text_from_content(content: Any) -> str:
     """Extract plain assistant text from an omp message content array, skipping thinking blobs."""
     if isinstance(content, str):
-        return content.strip()
+        return sanitize_utf8_text(content).strip()
     if not isinstance(content, list):
         return ""
     parts: list[str] = []
@@ -172,7 +172,7 @@ def extract_text_from_content(content: Any) -> str:
         if isinstance(item, dict) and item.get("type") == "text":
             txt = item.get("text")
             if isinstance(txt, str) and txt:
-                parts.append(txt)
+                parts.append(sanitize_utf8_text(txt))
     return "\n".join(parts).strip()
 
 
@@ -223,7 +223,12 @@ class OmpTelemetry:
     recent_events: deque[str] = field(default_factory=lambda: deque(maxlen=RECENT_EVENT_LIMIT))
 
     def _record_event(self, elapsed_sec: float, label: str) -> None:
-        self.recent_events.append(f"[{elapsed_sec:.0f}s] {label}")
+        self.recent_events.append(f"[{elapsed_sec:.0f}s] {sanitize_utf8_text(label)}")
+
+    def _add_touched(self, path: str) -> None:
+        clean = sanitize_utf8_text(path)
+        if clean and clean not in self.touched_files:
+            self.touched_files.append(clean)
 
     def apply_event(self, ev: dict[str, Any], now: float, started_at: float) -> str | None:
         """Apply one parsed JSONL event. Returns a short milestone message when noteworthy."""
@@ -234,7 +239,7 @@ class OmpTelemetry:
         if ev_type == "session":
             sid = ev.get("id")
             if isinstance(sid, str) and sid:
-                self.session_id = sid
+                self.session_id = sanitize_utf8_text(sid)
             return None
 
         if ev_type == "agent_start":
@@ -253,9 +258,9 @@ class OmpTelemetry:
             message = ev.get("message")
             if isinstance(message, dict) and message.get("role") == "assistant":
                 if message.get("model"):
-                    self.model = str(message["model"])
+                    self.model = sanitize_utf8_text(str(message["model"]))
                 if message.get("provider"):
-                    self.provider = str(message["provider"])
+                    self.provider = sanitize_utf8_text(str(message["provider"]))
             return None
 
         if ev_type == "message_update":
@@ -290,7 +295,7 @@ class OmpTelemetry:
 
         if ev_type == "tool_execution_start":
             call_id = str(ev.get("toolCallId") or f"call-{self.tool_calls_count + 1}")
-            tool_name = str(ev.get("toolName") or "tool")
+            tool_name = sanitize_utf8_text(str(ev.get("toolName") or "tool"))
             args = ev.get("args")
             summary = summarize_tool_args(tool_name, args)
             mutated = _extract_mutated_paths(args) if tool_name in FILE_MUTATING_TOOLS else []
@@ -316,7 +321,7 @@ class OmpTelemetry:
 
         if ev_type == "tool_execution_end":
             call_id = str(ev.get("toolCallId") or "")
-            tool_name = str(ev.get("toolName") or "tool")
+            tool_name = sanitize_utf8_text(str(ev.get("toolName") or "tool"))
             active = self.active_tools.pop(call_id, None)
             if active is None:
                 self.tool_calls_count += 1
@@ -326,20 +331,17 @@ class OmpTelemetry:
                 # Each inner toolCommand carries its own exitCode/mode, so successful inner
                 # dispatches (e.g. `resolve` apply) still count even if a later shell command failed.
                 for p in _extract_paths_from_bash_tool_commands(ev.get("result")):
-                    if p not in self.touched_files:
-                        self.touched_files.append(p)
+                    self._add_touched(p)
             elif not is_error:
                 if tool_name in FILE_MUTATING_TOOLS:
                     authoritative, result_paths = _extract_paths_from_result(ev.get("result"))
                     paths_to_add = result_paths if authoritative else (active.mutated_paths if active else [])
                     for p in paths_to_add:
-                        if p not in self.touched_files:
-                            self.touched_files.append(p)
+                        self._add_touched(p)
                 elif tool_name == "resolve":
                     _, result_paths = _extract_paths_from_result(ev.get("result"), is_resolve=True)
                     for p in result_paths:
-                        if p not in self.touched_files:
-                            self.touched_files.append(p)
+                        self._add_touched(p)
             status = "err" if is_error else "ok"
             label = f"tool_end {tool_name} ({status}, {dur:.1f}s)"
             self._record_event(elapsed, label)
@@ -351,11 +353,11 @@ class OmpTelemetry:
             message = ev.get("message")
             if isinstance(message, dict) and message.get("role") == "assistant":
                 if message.get("model"):
-                    self.model = str(message["model"])
+                    self.model = sanitize_utf8_text(str(message["model"]))
                 if message.get("provider"):
-                    self.provider = str(message["provider"])
+                    self.provider = sanitize_utf8_text(str(message["provider"]))
                 if message.get("stopReason"):
-                    self.stop_reason = str(message["stopReason"])
+                    self.stop_reason = sanitize_utf8_text(str(message["stopReason"]))
                 usage = message.get("usage")
                 if isinstance(usage, dict):
                     self.input_tokens += safe_int(usage.get("input"))

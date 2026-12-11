@@ -7,6 +7,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -52,8 +53,8 @@ def sanitize_utf8_text(text: str) -> str:
 
 
 def truncate_text(text: str, limit: int) -> str:
-    """Collapse whitespace and truncate text to a single compact line."""
-    compact = " ".join(text.split())
+    """Sanitize lone surrogates, collapse whitespace, and truncate text to a single compact line."""
+    compact = " ".join(sanitize_utf8_text(text).split())
     if len(compact) <= limit:
         return compact
     return compact[: max(0, limit - 1)] + "…"
@@ -62,9 +63,11 @@ def truncate_text(text: str, limit: int) -> str:
 def safe_int(value: Any, default: int = 0) -> int:
     if value is None or isinstance(value, bool):
         return default
+    if isinstance(value, float) and not math.isfinite(value):
+        return default
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -72,9 +75,10 @@ def safe_float(value: Any, default: float = 0.0) -> float:
     if value is None or isinstance(value, bool):
         return default
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
         return default
+    return out if math.isfinite(out) else default
 
 
 def _abspath_no_symlink(raw: str | Path) -> Path:
@@ -284,14 +288,28 @@ def create_private_temp_dir(prefix: str) -> tuple[Path, int]:
     raise OSError(f"No safe private temp parent directory available{f': {last_err}' if last_err else ''}")
 
 
-def open_verified_stranded_temp_dir(raw_path: str, *, expected_prefix: str) -> tuple[Path, int] | None:
-    """Strictly validate and open a stranded private 0700 temp dir for crash recovery."""
+def open_verified_stranded_temp_dir(
+    raw_path: str,
+    *,
+    expected_prefix: str,
+    legacy_prefix: str | None = None,
+) -> tuple[Path, int] | None:
+    """Strictly validate and open a stranded private 0700 temp dir for crash recovery.
+
+    Accepts current state-tagged `expected_prefix` directories AND upgrade-compatible
+    untagged `legacy_prefix` directories whose random suffix contains no `-` (so it can
+    never collide with another state root's tagged directory).
+    """
     if not raw_path or not expected_prefix:
         return None
     p = Path(raw_path)
     if not p.is_absolute() or ".." in p.parts:
         return None
-    if not p.name.startswith(expected_prefix):
+    matches_prefix = p.name.startswith(expected_prefix)
+    if not matches_prefix and legacy_prefix and p.name.startswith(legacy_prefix):
+        suffix = p.name[len(legacy_prefix) :]
+        matches_prefix = bool(suffix) and ("-" not in suffix)
+    if not matches_prefix:
         return None
     if not is_safe_temp_parent_dir(p.parent, require_writable=False):
         return None
@@ -489,22 +507,37 @@ def read_artifact_text(dir_fd: int, filename: str) -> str:
     return raw.decode("utf-8", errors="replace") if raw else ""
 
 
+def stat_regular_ident_at(dir_fd: int, filename: str) -> tuple[int, int] | None:
+    """Return (st_dev, st_ino) for a regular non-symlink file inside dir_fd, or None."""
+    try:
+        st = os.lstat(filename, dir_fd=dir_fd)
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            return None
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def verify_path_matches_ident(
+    expected_ident: tuple[int, int] | None, advertised_path: Path
+) -> Path | None:
+    """Return advertised_path iff os.lstat(advertised_path) is a regular file matching expected_ident."""
+    if expected_ident is None:
+        return None
+    try:
+        st = os.lstat(advertised_path)
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            return None
+        return advertised_path if (st.st_dev, st.st_ino) == expected_ident else None
+    except OSError:
+        return None
+
+
 def verify_artifact_path_matches_fd(
     dir_fd: int, filename: str, advertised_path: Path
 ) -> Path | None:
     """Return advertised_path iff it resolves (without final symlink) to the same regular inode as (dir_fd, filename)."""
-    try:
-        st_fd = os.lstat(filename, dir_fd=dir_fd)
-        if not stat.S_ISREG(st_fd.st_mode) or stat.S_ISLNK(st_fd.st_mode):
-            return None
-        st_adv = os.lstat(advertised_path)
-        if not stat.S_ISREG(st_adv.st_mode) or stat.S_ISLNK(st_adv.st_mode):
-            return None
-        if (st_fd.st_dev, st_fd.st_ino) != (st_adv.st_dev, st_adv.st_ino):
-            return None
-        return advertised_path
-    except OSError:
-        return None
+    return verify_path_matches_ident(stat_regular_ident_at(dir_fd, filename), advertised_path)
 
 
 def iter_matching_jsonl_file(
@@ -513,21 +546,33 @@ def iter_matching_jsonl_file(
     *,
     max_line_bytes: int = MAX_REPLAY_MATCH_LINE_BYTES,
     exclude_header_needles: tuple[bytes, ...] = (),
+    header_filter: Callable[[bytes], bool] | None = None,
+    oversized_match_needles: tuple[bytes, ...] = (),
     on_oversized_match: Callable[[bytes], None] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Stream matching JSONL records from an owned binary file object in bounded memory.
 
     Takes ownership of closing fobj via `with fobj:`. Lines exceeding REPLAY_PREFILTER_BYTES
-    whose header lacks all needles or contains an excluded header needle (e.g. huge tool outputs)
-    are discarded in O(1) memory. Matching lines exceeding max_line_bytes invoke
-    on_oversized_match(prefix) and are skipped.
+    whose header fails matching are discarded in O(1) memory. Matching lines exceeding
+    max_line_bytes invoke on_oversized_match(prefix) (if oversized_match_needles is supplied,
+    only when at least one needle appears anywhere in the skipped line via O(1) tail-overlap scan).
     """
     buf = bytearray()
     skipping = False
     header_checked = False
+    skip_scanning = False
+    skip_matched = False
+    skip_prefix = b""
+    skip_tail = b""
+    tail_overlap = max((len(n) - 1 for n in oversized_match_needles), default=0)
 
     def _header_matches(header: bytes) -> bool:
+        if header_filter is not None:
+            return header_filter(header)
         return any(n in header for n in needles) and not any(ex in header for ex in exclude_header_needles)
+
+    def _scan_for_oversized_needle(data: bytes) -> bool:
+        return any(n in data for n in oversized_match_needles)
 
     try:
         with fobj:
@@ -540,13 +585,33 @@ def iter_matching_jsonl_file(
                     nl = chunk.find(b"\n", start)
                     if nl == -1:
                         rem = chunk[start:]
-                        if not skipping:
+                        if skipping:
+                            if skip_scanning and not skip_matched:
+                                window = skip_tail + rem
+                                if _scan_for_oversized_needle(window):
+                                    skip_matched = True
+                                    skip_tail = b""
+                                elif tail_overlap > 0:
+                                    skip_tail = window[-tail_overlap:]
+                        else:
                             if len(buf) + len(rem) > max_line_bytes:
-                                if on_oversized_match is not None:
-                                    prefix = bytes(buf[:REPLAY_HEADER_SCAN_BYTES])
-                                    if len(prefix) < REPLAY_HEADER_SCAN_BYTES:
-                                        prefix += rem[: REPLAY_HEADER_SCAN_BYTES - len(prefix)]
-                                    if _header_matches(prefix):
+                                prefix = bytes(buf[:REPLAY_HEADER_SCAN_BYTES])
+                                if len(prefix) < REPLAY_HEADER_SCAN_BYTES:
+                                    prefix += rem[: REPLAY_HEADER_SCAN_BYTES - len(prefix)]
+                                if on_oversized_match is not None and _header_matches(prefix):
+                                    if oversized_match_needles:
+                                        skip_scanning = True
+                                        skip_prefix = prefix
+                                        buf_tail = bytes(buf[-tail_overlap:]) if tail_overlap > 0 else b""
+                                        if _scan_for_oversized_needle(bytes(buf)) or _scan_for_oversized_needle(
+                                            buf_tail + rem
+                                        ):
+                                            skip_matched = True
+                                            skip_tail = b""
+                                        elif tail_overlap > 0:
+                                            combined_tail = buf_tail + rem
+                                            skip_tail = combined_tail[-tail_overlap:]
+                                    else:
                                         on_oversized_match(prefix)
                                 skipping = True
                                 buf.clear()
@@ -563,16 +628,31 @@ def iter_matching_jsonl_file(
                     part = chunk[start:nl]
                     start = nl + 1
                     if skipping:
+                        if skip_scanning:
+                            if not skip_matched and _scan_for_oversized_needle(skip_tail + part):
+                                skip_matched = True
+                            if skip_matched and on_oversized_match is not None:
+                                on_oversized_match(skip_prefix)
                         skipping = False
+                        skip_scanning = False
+                        skip_matched = False
+                        skip_prefix = b""
+                        skip_tail = b""
                         header_checked = False
                         buf.clear()
                         continue
                     if len(buf) + len(part) > max_line_bytes:
-                        if on_oversized_match is not None:
-                            prefix = bytes(buf[:REPLAY_HEADER_SCAN_BYTES])
-                            if len(prefix) < REPLAY_HEADER_SCAN_BYTES:
-                                prefix += part[: REPLAY_HEADER_SCAN_BYTES - len(prefix)]
-                            if _header_matches(prefix):
+                        prefix = bytes(buf[:REPLAY_HEADER_SCAN_BYTES])
+                        if len(prefix) < REPLAY_HEADER_SCAN_BYTES:
+                            prefix += part[: REPLAY_HEADER_SCAN_BYTES - len(prefix)]
+                        if on_oversized_match is not None and _header_matches(prefix):
+                            if oversized_match_needles:
+                                buf_tail = bytes(buf[-tail_overlap:]) if tail_overlap > 0 else b""
+                                if _scan_for_oversized_needle(bytes(buf)) or _scan_for_oversized_needle(
+                                    buf_tail + part
+                                ):
+                                    on_oversized_match(prefix)
+                            else:
                                 on_oversized_match(prefix)
                         buf.clear()
                         header_checked = False
@@ -587,7 +667,9 @@ def iter_matching_jsonl_file(
                             pass
                     buf.clear()
                     header_checked = False
-            if buf and not skipping and any(n in buf for n in needles):
+            if skipping and skip_scanning and skip_matched and on_oversized_match is not None:
+                on_oversized_match(skip_prefix)
+            elif buf and not skipping and any(n in buf for n in needles):
                 try:
                     obj = json.loads(buf.decode("utf-8", errors="replace"))
                     if isinstance(obj, dict):
@@ -604,6 +686,8 @@ def iter_matching_jsonl_fd(
     *,
     max_line_bytes: int = MAX_REPLAY_MATCH_LINE_BYTES,
     exclude_header_needles: tuple[bytes, ...] = (),
+    header_filter: Callable[[bytes], bool] | None = None,
+    oversized_match_needles: tuple[bytes, ...] = (),
     on_oversized_match: Callable[[bytes], None] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Transfer fd ownership into a file object and stream matching JSONL records."""
@@ -620,6 +704,8 @@ def iter_matching_jsonl_fd(
         needles,
         max_line_bytes=max_line_bytes,
         exclude_header_needles=exclude_header_needles,
+        header_filter=header_filter,
+        oversized_match_needles=oversized_match_needles,
         on_oversized_match=on_oversized_match,
     )
 
@@ -979,6 +1065,31 @@ def has_live_group_members(pgid: int) -> bool:
 
 
 is_group_live = has_live_group_members
+
+
+def find_verified_job_pids(job_id: str, state_id: str | None = None) -> list[int]:
+    """Return live non-zombie PIDs carrying exact (job_id, state_id) env markers on Linux."""
+    if not job_id or not has_linux_proc():
+        return []
+    proc_root = Path("/proc")
+    my_pid = os.getpid()
+    matched: list[int] = []
+    try:
+        for entry in proc_root.iterdir():
+            name = entry.name
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            if pid == my_pid:
+                continue
+            if not _proc_has_job_marker(pid, job_id, state_id=state_id):
+                continue
+            info = _read_linux_proc_stat(pid)
+            if info is not None and info[0] not in ("Z", "X"):
+                matched.append(pid)
+    except OSError:
+        return []
+    return matched
 
 
 def _open_verified_job_pidfds(
@@ -1576,8 +1687,8 @@ async def drain_readers_after_exit(
 ) -> bool:
     """Drain stdout/stderr after leader exit, clean surviving group members, and close leaked pipes.
 
-    When (job_id, leader_start_time) are supplied, uses pidfd-verified group termination so a
-    retired/reused PGID is never signalled via raw killpg.
+    Strictly uses pidfd-verified group/job termination (never raw unverified killpg on a
+    potentially reused PGID after eof_grace_sec).
     Returns True iff the job's process group has no remaining live non-zombie members.
     """
     pending: set[asyncio.Task[Any]] = set(reader_tasks)
@@ -1587,6 +1698,8 @@ async def drain_readers_after_exit(
     def _still_live() -> bool:
         if leader_start_time is not None and has_linux_proc():
             return bool(find_live_group_pids(pgid, leader_start_time))
+        if job_id is not None and has_linux_proc():
+            return bool(find_verified_job_pids(job_id, state_id))
         return has_live_group_members(pgid)
 
     if _still_live():
@@ -1598,8 +1711,8 @@ async def drain_readers_after_exit(
                 state_id=state_id,
                 grace_sec=kill_grace_sec,
             )
-        else:
-            await terminate_pgid(pgid, proc=None, grace_sec=kill_grace_sec)
+        elif job_id is not None:
+            await terminate_stray_job_processes(job_id, state_id, grace_sec=kill_grace_sec)
         if pending:
             _, pending = await asyncio.wait(pending, timeout=eof_grace_sec)
 

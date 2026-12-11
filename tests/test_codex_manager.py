@@ -122,6 +122,12 @@ elif "MODE=TEXT_BEFORE_TYPE_OVERSIZED" in prompt:
     sys.stdout.flush()
     emit({{"type": "turn.completed", "usage": {{"input_tokens": 100, "output_tokens": 20}}}})
     sys.exit(0)
+elif "MODE=OVERSIZED_MCP_TOOL_AFTER_ANSWER" in prompt:
+    emit({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": "REAL_CODEX_ANSWER"}}}})
+    # Oversized mcp_tool_call item.completed (> replay cap) — must NOT be mistaken for a lost agent_message!
+    emit({{"type": "item.completed", "item": {{"id": "t1", "type": "mcp_tool_call", "server": "s", "tool": "t", "result": "M" * 12000}}}})
+    emit({{"type": "turn.completed", "usage": {{"input_tokens": 100, "output_tokens": 20}}}})
+    sys.exit(0)
 elif is_review:
     final = "REVIEW_OK|ARGV:" + " ".join(args) + "|PROMPT:" + prompt
 elif is_resume:
@@ -884,3 +890,107 @@ async def test_codex_round5_consolidation_out_only_text_before_type_cleanup_and_
     await mgr.shutdown()
     with pytest.raises(RuntimeError, match="shutting down"):
         await mgr.start(prompt="after shutdown", cwd=str(repo))
+
+
+@pytest.mark.asyncio
+async def test_round6_final_tail_codex_fixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _make_fake_codex(tmp_path)
+    repo = tmp_path / "repo_r6"
+    repo.mkdir()
+    state = tmp_path / "state_r6"
+    mgr = CodexJobManager(state_dir=state, codex_bin=str(fake), cancel_grace_sec=0.3)
+
+    # 1. [Item #3] Codex prefers kernel-isolated stdout `streamed` over tampered `/tmp/last_message.txt`
+    assert _choose_codex_final_text(b"TAMPERED_TMP_TEXT", "TRUSTED_STDOUT_ANSWER") == (
+        "TRUSTED_STDOUT_ANSWER",
+        False,
+    )
+    assert _choose_codex_final_text(b"FALLBACK_WHEN_EMPTY", "") == ("FALLBACK_WHEN_EMPTY", True)
+
+    # 2. [Item #1 & #5] Live finalization preserves out_tmp_dir when final.txt write fails on -o-only job,
+    #    persists out_tmp_dir in meta.json, and lazy retry writes final.txt + cleans up out_tmp_dir!
+    real_write_text = codex_manager_mod.atomic_write_artifact_text
+    fail_final = [True]
+
+    def flaky_final(dir_fd, filename, content):
+        if filename == "final.txt" and fail_final[0]:
+            raise OSError("ENOSPC final")
+        return real_write_text(dir_fd, filename, content)
+
+    monkeypatch.setattr(codex_manager_mod, "atomic_write_artifact_text", flaky_final)
+    j_out = await mgr.start(prompt="MODE=OUT_FILE_ONLY_LONG", cwd=str(repo))
+    res1 = await mgr.wait(j_out["job_id"])
+    assert res1["state"] == "done"
+    assert res1["final_text"].startswith("OUT_ONLY_")
+    job_obj = mgr._jobs[j_out["job_id"]]
+    assert job_obj.final_text_saved is False
+    assert job_obj.out_tmp_dir is not None and job_obj.out_tmp_dir.exists()
+    persisted_meta = json.loads((state / j_out["job_id"] / "meta.json").read_text())
+    assert persisted_meta["out_tmp_dir"] == str(job_obj.out_tmp_dir)
+    preserved_path = job_obj.out_tmp_dir
+
+    # Once disk recovers, status() lazily writes final.txt, cleans up out_tmp_dir, clears meta["out_tmp_dir"], closes job_dir_fd!
+    fail_final[0] = False
+    assert mgr.status(j_out["job_id"])["state"] == "done"
+    assert job_obj.final_text_saved is True
+    assert job_obj.out_tmp_dir is None
+    assert not preserved_path.exists()
+    assert json.loads((state / j_out["job_id"] / "meta.json").read_text())["out_tmp_dir"] is None
+    assert (state / j_out["job_id"] / "final.txt").read_text(encoding="utf-8").startswith("OUT_ONLY_")
+    monkeypatch.undo()
+
+    # 3. [Item #7] Upgrade compatibility: legacy untagged ed80833 out_tmp_dir (`cli-agents-<job_id>-<rand>`)
+    #    with NO `-` in suffix is recovered cleanly, while tagged other-state-root dir is still rejected!
+    safe_parent = tmp_path / "safe_legacy_parent"
+    safe_parent.mkdir()
+    os.chmod(safe_parent, 0o700)
+    leg_id = "codex-deadbeef81"
+    leg_tmp = safe_parent / f"cli-agents-{leg_id}-legacyrand88"
+    leg_tmp.mkdir(mode=0o700)
+    os.chmod(leg_tmp, 0o700)
+    (leg_tmp / "last_message.txt").write_text("UPGRADE_COMPAT_RECOVERED", encoding="utf-8")
+    leg_jdir = state / leg_id
+    leg_jdir.mkdir(parents=True)
+    (leg_jdir / "meta.json").write_text(
+        json.dumps(
+            {
+                "job_id": leg_id,
+                "thread_id": "tid-leg-compat",
+                "kind": "exec",
+                "state": "running",
+                "terminated": False,
+                "pid": 99999999,
+                "proc_start_time": 1,
+                "launch_provenance": "env",
+                "owner_pid": 99999999,
+                "owner_start_time": 1,
+                "cwd": str(repo),
+                "sandbox": "workspace-write",
+                "out_tmp_dir": str(leg_tmp),
+                "telemetry": {},
+                "events_path": str(leg_jdir / "events.jsonl"),
+                "final_text_path": str(leg_jdir / "final.txt"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    leg_res = await mgr.wait(leg_id)
+    assert leg_res["final_text"] == "UPGRADE_COMPAT_RECOVERED"
+    assert not leg_tmp.exists()
+    assert (leg_jdir / "final.txt").read_text(encoding="utf-8") == "UPGRADE_COMPAT_RECOVERED"
+
+    # 4. [Item #10] Oversized mcp_tool_call item.completed (> replay cap) must NOT fail job as lost agent_message!
+    monkeypatch.setattr(codex_manager_mod, "DEFAULT_STREAM_LIMIT", 2048)
+    monkeypatch.setattr(codex_manager_mod, "MAX_REPLAY_MATCH_LINE_BYTES", 8192)
+    j_mcp = await mgr.start(prompt="MODE=OVERSIZED_MCP_TOOL_AFTER_ANSWER", cwd=str(repo))
+    mcp_res = await mgr.wait(j_mcp["job_id"])
+    assert mcp_res["state"] == "done"
+    assert mcp_res["final_text"] == "REAL_CODEX_ANSWER"
+    monkeypatch.undo()
+
+    # 5. [Item #4] shutdown() gates new disk replays
+    await mgr.shutdown()
+    with pytest.raises(RuntimeError, match="shutting down"):
+        await mgr._recover_events_async(j_mcp["job_id"])

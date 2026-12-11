@@ -183,6 +183,27 @@ elif "MODE=DEEP_JSON_AND_LONE_SURROGATE" in prompt:
     sys.exit(0)
 elif "MODE=MODELS_LEAK_HELPER" in prompt:
     final = "OK"
+elif "MODE=OVERSIZED_ONLY_ASSISTANT_MSG" in prompt:
+    # No prior live assistant text, only an oversized assistant message_end (> 2048)
+    big = "M" * 4000
+    emit({{
+        "type": "message_end",
+        "message": {{"role": "assistant", "content": [{{"type": "text", "text": big}}]}},
+    }})
+    emit({{"type": "turn_end"}})
+    sys.exit(0)
+elif "MODE=AGENT_END_WITH_USER_PREFIX" in prompt:
+    # Oversized agent_end (> 64 KiB prefilter) starting with role=user & role=toolResult before assistant!
+    emit({{
+        "type": "agent_end",
+        "isTerminal": True,
+        "messages": [
+            {{"role": "user", "content": "user prompt " + ("U" * 70000)}},
+            {{"role": "toolResult", "content": [{{"type": "text", "text": "tool out"}}]}},
+            {{"role": "assistant", "content": [{{"type": "text", "text": "AGENT_END_AFTER_USER_RECOVERED"}}]}},
+        ],
+    }})
+    sys.exit(0)
 elif "MODE=COST_LIMIT" in prompt:
     sys.exit(3)
 elif "MODE=FAIL" in prompt:
@@ -1279,10 +1300,10 @@ async def test_round5_consolidation_lifecycle_replay_watchdog_and_pinning(
     replay_release = asyncio.Event()
     orig_recover = mgr._recover_events_async
 
-    async def slow_replay(job_id: str, *, pinned_dir_fd: int | None = None):
+    async def slow_replay(job_id: str, *, pinned_dir_fd: int | None = None, **kwargs):
         replay_entered.set()
         await replay_release.wait()
-        return await orig_recover(job_id, pinned_dir_fd=pinned_dir_fd)
+        return await orig_recover(job_id, pinned_dir_fd=pinned_dir_fd, **kwargs)
 
     monkeypatch.setattr(omp_manager_mod, "DEFAULT_STREAM_LIMIT", 2048)
     monkeypatch.setattr(mgr, "_recover_events_async", slow_replay)
@@ -1447,3 +1468,201 @@ async def test_round5_consolidation_lifecycle_replay_watchdog_and_pinning(
     await mgr.shutdown()
     with pytest.raises(RuntimeError, match="shutting down"):
         await mgr.start(prompt="after shutdown", cwd=str(tmp_path))
+
+
+@pytest.mark.asyncio
+async def test_round6_final_tail_omp_fixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _make_fake_omp(tmp_path)
+    state = tmp_path / "r6_omp_state"
+    mgr = OmpJobManager(
+        state_dir=state,
+        omp_bin=str(fake),
+        watchdog_interval_sec=0.1,
+        cancel_grace_sec=0.4,
+        reader_eof_grace_sec=0.25,
+    )
+
+    # 1. [Item #9] OMP replay recovers >64KiB agent_end whose messages start with role="user" / role="toolResult"
+    monkeypatch.setattr(omp_manager_mod, "DEFAULT_STREAM_LIMIT", 2048)
+    j_ae = await mgr.start(prompt="MODE=AGENT_END_WITH_USER_PREFIX", cwd=str(tmp_path))
+    ae_res = await mgr.wait(j_ae["job_id"])
+    assert ae_res["state"] == "done"
+    assert ae_res["final_text"] == "AGENT_END_AFTER_USER_RECOVERED"
+    monkeypatch.undo()
+
+    # 2. [Item #8] OMP never reports partial-spool replay as "done" after oversized assistant loss (empty live text)
+    monkeypatch.setattr(omp_manager_mod, "DEFAULT_STREAM_LIMIT", 2048)
+    real_open_append = omp_manager_mod.open_artifact_append
+
+    class _FailSpoolAfterStart:
+        def __init__(self, inner):
+            self._inner = inner
+            self._written = 0
+
+        def write(self, data: bytes) -> int:
+            if self._written + len(data) > 500:
+                raise OSError("ENOSPC")
+            self._written += len(data)
+            return self._inner.write(data)
+
+        def flush(self) -> None:
+            self._inner.flush()
+
+        def close(self) -> None:
+            self._inner.close()
+
+    def failing_spool_fn(dir_fd, filename):
+        f = real_open_append(dir_fd, filename)
+        if filename == "events.jsonl" and f is not None:
+            return _FailSpoolAfterStart(f)
+        return f
+
+    monkeypatch.setattr(omp_manager_mod, "open_artifact_append", failing_spool_fn)
+    j_part = await mgr.start(prompt="MODE=OVERSIZED_ONLY_ASSISTANT_MSG", cwd=str(tmp_path))
+    part_res = await mgr.wait(j_part["job_id"])
+    assert part_res["state"] == "failed"
+    assert "events.jsonl" in (part_res.get("error") or "")
+    monkeypatch.undo()
+
+    # 3. [Item #5 & #6] Lazy retry persists final.txt too, AND replacing job_dir after job_dir_fd closed
+    #    returns full untruncated text inline via saved final_text_ident!
+    monkeypatch.setattr(omp_manager_mod, "FINAL_TEXT_INLINE_LIMIT", 64)
+    real_write_text = omp_manager_mod.atomic_write_artifact_text
+    fail_final_flag = [True]
+
+    def flaky_final_txt(dir_fd, filename, content):
+        if filename == "final.txt" and fail_final_flag[0]:
+            raise OSError("ENOSPC final")
+        return real_write_text(dir_fd, filename, content)
+
+    monkeypatch.setattr(omp_manager_mod, "atomic_write_artifact_text", flaky_final_txt)
+    j_laz = await mgr.start(prompt="MODE=LONG_TEXT", cwd=str(tmp_path))
+    laz_res1 = await mgr.wait(j_laz["job_id"])
+    assert mgr._jobs[j_laz["job_id"]].final_text_saved is False
+    assert laz_res1.get("final_text_path") == str(state / j_laz["job_id"] / "events.jsonl")
+    fail_final_flag[0] = False
+    # Next status() lazily retries final.txt, saves final_text_ident, and closes job_dir_fd!
+    assert mgr.status(j_laz["job_id"])["state"] == "done"
+    assert mgr._jobs[j_laz["job_id"]].final_text_saved is True
+    assert mgr._jobs[j_laz["job_id"]].job_dir_fd is None
+    assert (state / j_laz["job_id"] / "final.txt").is_file()
+
+    # Replace job_dir with a decoy job_dir of the SAME job_id (after job_dir_fd is closed!)
+    orig_jd = state / j_laz["job_id"]
+    moved_jd = tmp_path / "moved_single_job_dir"
+    orig_jd.rename(moved_jd)
+    orig_jd.mkdir()
+    (orig_jd / "final.txt").write_text("DECOY_REPLACED_JOB_DIR", encoding="utf-8")
+    # In-memory wait() compares against saved final_text_ident -> mismatch -> full untruncated inline!
+    laz_res2 = await mgr.wait(j_laz["job_id"])
+    assert laz_res2["final_text"].startswith("LONG_BODY_")
+    assert len(laz_res2["final_text"]) == len("LONG_BODY_") + 240
+    assert "final_text_truncated" not in laz_res2
+    assert "final_text_path" not in laz_res2
+    monkeypatch.undo()
+
+    # 4. [Item #12] cancel() during drain_readers_after_exit after exit_code==0 must NOT overwrite state to "cancelled"
+    drain_entered = asyncio.Event()
+    drain_release = asyncio.Event()
+    real_drain = omp_manager_mod.drain_readers_after_exit
+
+    async def slow_drain(*args, **kwargs) -> bool:
+        drain_entered.set()
+        await drain_release.wait()
+        return await real_drain(*args, **kwargs)
+
+    monkeypatch.setattr(omp_manager_mod, "drain_readers_after_exit", slow_drain)
+    j_dr = await mgr.start(prompt="quick exit", cwd=str(tmp_path))
+    await asyncio.wait_for(drain_entered.wait(), timeout=5.0)
+    assert mgr._jobs[j_dr["job_id"]].exit_code == 0
+    c_dr_task = asyncio.create_task(mgr.cancel(j_dr["job_id"]))
+    await asyncio.sleep(0.05)
+    drain_release.set()
+    c_dr_res = await asyncio.wait_for(c_dr_task, timeout=5.0)
+    assert c_dr_res["state"] == "done"
+    monkeypatch.undo()
+
+    # 5. [Item #13] Peer cancel() on finished owner's surviving verified helper persists terminated=True keeping state="done"
+    peer_id = "omp-deadbeef98765432"
+    peer_env = dict(os.environ)
+    peer_env[JOB_ENV_VAR] = peer_id
+    peer_env[STATE_ENV_VAR] = state_id_from_fd(mgr._state_root_fd) or ""
+    peer_helper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        env=peer_env,
+        start_new_session=True,
+    )
+    try:
+        peer_dir = state / peer_id
+        (peer_dir / "session").mkdir(parents=True)
+        (peer_dir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "job_id": peer_id,
+                    "session_id": "peer-sid",
+                    "session_dir": str(peer_dir / "session"),
+                    "state": "done",
+                    "terminated": False,
+                    "finished_at": 1700000000.0,
+                    "pid": peer_helper.pid,
+                    "proc_start_time": get_proc_start_time(peer_helper.pid),
+                    "launch_provenance": "env",
+                    "owner_pid": os.getpid(),  # owner is STILL ALIVE, but finished_at is set!
+                    "owner_start_time": get_proc_start_time(os.getpid()),
+                    "cwd": str(tmp_path),
+                    "telemetry": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        p_cancel = await mgr.cancel(peer_id)
+        peer_helper.wait(timeout=3.0)
+        assert p_cancel["state"] == "done"
+        assert p_cancel["terminated"] is True
+        assert p_cancel["persisted"] is True
+        persisted_meta = json.loads((peer_dir / "meta.json").read_text())
+        assert persisted_meta["state"] == "done"
+        assert persisted_meta["terminated"] is True
+    finally:
+        if peer_helper.poll() is None:
+            peer_helper.kill()
+            peer_helper.wait()
+
+    # 6. [Item #14] Pre-start supervisor cancellation persists "failed" before closing job_dir_fd
+    j_pre = await mgr.start(prompt="MODE=STALL", cwd=str(tmp_path), idle_timeout_sec=60)
+    pre_job = mgr._jobs[j_pre["job_id"]]
+    assert pre_job.supervisor_task is not None
+    # Cancel IMMEDIATELY without yielding (pre-start path!)
+    pre_job.supervisor_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pre_job.supervisor_task
+    assert pre_job.done_event.is_set()
+    assert pre_job.job_dir_fd is None
+    assert json.loads((state / j_pre["job_id"] / "meta.json").read_text())["state"] == "failed"
+
+    # 7. [Items #2 & #11] omp_models preserves already-received stdout on pipe-drain timeout & cleans tagged helper
+    stuck_models = tmp_path / "stuck_models_omp.py"
+    stuck_models.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, signal, subprocess, sys\n"
+        "# Spawn SIGTERM-ignoring child holding stdout open, then leader prints JSON and exits!\n"
+        "subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'])\n"
+        "if sys.argv[1] == 'models':\n"
+        "    assert os.environ.get('CLI_AGENTS_MCP_JOB_ID', '').startswith('omp-models-')\n"
+        "    print(json.dumps({'models': [{'provider': 'p', 'id': 'm1', 'selector': 'p/m1', 'name': 'M1', 'thinking': []}]}), flush=True)\n"
+        "else:\n"
+        "    print(json.dumps({}), flush=True)\n",
+        encoding="utf-8",
+    )
+    stuck_models.chmod(stuck_models.stat().st_mode | stat.S_IXUSR)
+    mgr_sm = OmpJobManager(state_dir=tmp_path / "sm_state", omp_bin=str(stuck_models), reader_eof_grace_sec=0.15)
+    sm_res = await asyncio.wait_for(mgr_sm.list_models(), timeout=5.0)
+    assert sm_res["total_matched"] == 1
+    await mgr_sm.shutdown()
+
+    # 8. [Item #4] shutdown() gates new disk replays
+    await mgr.shutdown()
+    with pytest.raises(RuntimeError, match="shutting down"):
+        await mgr._recover_events_async(j_ae["job_id"])

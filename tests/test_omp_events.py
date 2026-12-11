@@ -496,3 +496,53 @@ def test_per_file_results_and_skipped_tool_start_count() -> None:
     )
     assert tel.tool_calls_count == 1
     assert tel.touched_files == ["src/ok1.py", "src/ok2.py"]
+
+
+def test_infinity_usage_and_surrogate_sanitization_in_omp_telemetry() -> None:
+    tel = OmpTelemetry()
+    tel.apply_event(
+        {
+            "type": "tool_execution_start",
+            "toolCallId": "s1",
+            "toolName": "edit",
+            "args": {"path": "src/bad\ud800name.py"},
+        },
+        1.0,
+        0.0,
+    )
+    tel.apply_event(
+        {"type": "tool_execution_end", "toolCallId": "s1", "toolName": "edit", "isError": False},
+        2.0,
+        0.0,
+    )
+    tel.apply_event(
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "model": "m\ud800",
+                "usage": {
+                    "input": 1e309,
+                    "output": float("inf"),
+                    "totalTokens": float("nan"),
+                    "cost": {"total": 1e309},
+                },
+                "content": [{"type": "text", "text": "ans \ud800 ok"}],
+            },
+        },
+        3.0,
+        0.0,
+    )
+    snap = tel.snapshot(3.0)
+    assert snap["usage"]["input_tokens"] == 0
+    assert snap["usage"]["output_tokens"] == 0
+    assert snap["usage"]["total_tokens"] == 0
+    assert snap["usage"]["cost_usd"] == 0.0
+    assert snap["touched_files"] == ["src/bad\ufffdname.py"]
+    assert snap["model"] == "m\ufffd"
+    assert snap["last_text_preview"] == "ans \ufffd ok"
+    assert tel.final_text == "ans \ufffd ok"
+    # Verify entire snapshot encodes cleanly as strict UTF-8 JSON
+    import json
+
+    json.dumps(snap, ensure_ascii=False).encode("utf-8")

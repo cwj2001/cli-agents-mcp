@@ -6,7 +6,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..runtime import safe_int, truncate_text
+from ..runtime import safe_int, sanitize_utf8_text, truncate_text
 
 RECENT_EVENT_LIMIT = 12
 TEXT_PREVIEW_LIMIT = 240
@@ -15,7 +15,7 @@ ITEM_SUMMARY_LIMIT = 120
 
 def summarize_codex_item(item: dict[str, Any]) -> tuple[str, str]:
     """Return (tool_label, compact_summary) for a codex exec JSONL item."""
-    itype = str(item.get("type") or "item")
+    itype = sanitize_utf8_text(str(item.get("type") or "item"))
     if itype == "command_execution":
         cmd = str(item.get("command") or "")
         return "bash", truncate_text(cmd, ITEM_SUMMARY_LIMIT)
@@ -27,9 +27,9 @@ def summarize_codex_item(item: dict[str, Any]) -> tuple[str, str]:
                 return "file_change", truncate_text(", ".join(paths[:4]), ITEM_SUMMARY_LIMIT)
         return "file_change", ""
     if itype == "mcp_tool_call":
-        server = item.get("server") or ""
-        tool = item.get("tool") or ""
-        label = f"mcp:{server}/{tool}" if server and tool else (str(tool) or "mcp_tool")
+        server = sanitize_utf8_text(str(item.get("server") or ""))
+        tool = sanitize_utf8_text(str(item.get("tool") or ""))
+        label = f"mcp:{server}/{tool}" if server and tool else (tool or "mcp_tool")
         return label, ""
     if itype == "web_search":
         q = str(item.get("query") or "")
@@ -67,7 +67,7 @@ class CodexTelemetry:
     recent_events: deque[str] = field(default_factory=lambda: deque(maxlen=RECENT_EVENT_LIMIT))
 
     def _record_event(self, elapsed_sec: float, label: str) -> None:
-        self.recent_events.append(f"[{elapsed_sec:.0f}s] {label}")
+        self.recent_events.append(f"[{elapsed_sec:.0f}s] {sanitize_utf8_text(label)}")
 
     def _record_changes(self, item: dict[str, Any]) -> None:
         changes = item.get("changes")
@@ -76,8 +76,10 @@ class CodexTelemetry:
         for ch in changes:
             if isinstance(ch, dict):
                 path = ch.get("path")
-                if isinstance(path, str) and path and path not in self.touched_files:
-                    self.touched_files.append(path)
+                if isinstance(path, str) and path:
+                    clean = sanitize_utf8_text(path)
+                    if clean and clean not in self.touched_files:
+                        self.touched_files.append(clean)
 
     def apply_event(self, ev: dict[str, Any], now: float, started_at: float) -> str | None:
         """Apply one parsed JSONL event. Returns a short milestone message when noteworthy."""
@@ -88,7 +90,7 @@ class CodexTelemetry:
         if ev_type == "thread.started":
             tid = ev.get("thread_id")
             if isinstance(tid, str) and tid:
-                self.thread_id = tid
+                self.thread_id = sanitize_utf8_text(tid)
             self.phase = "thread_started"
             self._record_event(elapsed, "thread_started")
             return "thread_started"
@@ -152,7 +154,7 @@ class CodexTelemetry:
             if itype == "agent_message":
                 txt = item.get("text")
                 if isinstance(txt, str) and txt.strip():
-                    self.final_text = txt.strip()
+                    self.final_text = sanitize_utf8_text(txt).strip()
                     self.last_text_preview = truncate_text(self.final_text, TEXT_PREVIEW_LIMIT)
                 self.phase = "generating"
                 return None
@@ -200,13 +202,13 @@ class CodexTelemetry:
         if ev_type == "turn.failed":
             err = ev.get("error")
             msg = err.get("message") if isinstance(err, dict) else str(err or "turn failed")
-            self.error_message = str(msg)
+            self.error_message = sanitize_utf8_text(str(msg))
             self.phase = "failed"
             self._record_event(elapsed, f"turn_failed: {truncate_text(self.error_message, 100)}")
             return "turn_failed"
 
         if ev_type == "error":
-            msg = str(ev.get("message") or "codex error")
+            msg = sanitize_utf8_text(str(ev.get("message") or "codex error"))
             self.error_message = msg
             self._record_event(elapsed, f"error: {truncate_text(msg, 100)}")
             return f"error: {truncate_text(msg, 80)}"

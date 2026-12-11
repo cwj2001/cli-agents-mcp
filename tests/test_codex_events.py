@@ -162,3 +162,40 @@ def test_codex_failed_or_started_file_change_not_recorded_as_touched() -> None:
         0.0,
     )
     assert tel.touched_files == ["src/ok.py"]
+
+
+def test_codex_infinity_usage_and_surrogate_telemetry_sanitized() -> None:
+    import json
+
+    tel = CodexTelemetry()
+    tel.apply_event({"type": "thread.started", "thread_id": "tid-\ud800"}, 0.1, 0.0)
+    tel.apply_event(
+        {
+            "type": "item.completed",
+            "item": {
+                "id": "fc1",
+                "type": "file_change",
+                "changes": [{"path": "a\ud800b.py", "kind": "update"}],
+                "status": "completed",
+            },
+        },
+        1.0,
+        0.0,
+    )
+    tel.apply_event(
+        {"type": "turn.failed", "error": {"message": "err \ud800 boom"}},
+        2.0,
+        0.0,
+    )
+    tel.apply_event(
+        {"type": "turn.completed", "usage": {"input_tokens": 1e309, "output_tokens": float("nan")}},
+        3.0,
+        0.0,
+    )
+    snap = tel.snapshot(3.0)
+    assert snap["thread_id"] == "tid-\ufffd"
+    assert snap["touched_files"] == ["a\ufffdb.py"]
+    assert snap["usage"]["input_tokens"] == 0
+    assert snap["usage"]["output_tokens"] == 0
+    assert tel.error_message == "err \ufffd boom"
+    json.dumps(snap, ensure_ascii=False).encode("utf-8")
