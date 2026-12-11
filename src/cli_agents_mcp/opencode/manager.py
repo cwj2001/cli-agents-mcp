@@ -7,6 +7,7 @@ import errno
 import json
 import os
 import re
+import sqlite3
 import stat
 import time
 import uuid
@@ -70,6 +71,10 @@ from ..runtime import (
 from .events import OpencodeTelemetry
 
 VALID_RESUME_MODES = ("continue", "fork")
+READ_ONLY_PERMISSION_RULES: tuple[dict[str, str], ...] = tuple(
+    {"action": action, "resource": "*", "effect": "deny"}
+    for action in ("bash", "shell", "edit", "write", "patch", "apply_patch", "multiedit")
+)
 ACTIVE_OR_ORPHAN_STATES = ("running", "orphaned", "orphaned_unverified")
 OPENCODE_SESSION_NEEDLES = (b'"sessionID"',)
 OPENCODE_TEXT_NEEDLES = (b'"type":"text"', b'"type": "text"')
@@ -537,6 +542,7 @@ class OpencodeJobManager:
         state_dir: Path | str | None = None,
         opencode_bin: str | None = None,
         config_dir: Path | str | None = None,
+        data_dir: Path | str | None = None,
         watchdog_interval_sec: float = 2.0,
         cancel_grace_sec: float = 5.0,
         reader_eof_grace_sec: float = 2.0,
@@ -551,12 +557,25 @@ class OpencodeJobManager:
         self._state_root_fd: int | None = open_state_root_fd(self.state_dir)
         self._state_id: str | None = state_id_from_fd(self._state_root_fd)
         self._explicit_opencode_bin = opencode_bin
-        self._config_dir = (
-            Path(config_dir).expanduser().resolve()
-            if config_dir is not None
-            else Path(
-                os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")
-            ).expanduser().resolve()
+        env_cfg_dir = os.environ.get("OPENCODE_CONFIG_DIR")
+        if config_dir is not None:
+            self._config_dir = Path(config_dir).expanduser().resolve()
+        elif env_cfg_dir:
+            self._config_dir = Path(env_cfg_dir).expanduser().resolve()
+        else:
+            self._config_dir = (
+                Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+                .expanduser()
+                .resolve()
+                / "opencode"
+            )
+        self._explicit_data_dir = data_dir is not None
+        self._data_dir = (
+            Path(data_dir).expanduser().resolve()
+            if data_dir is not None
+            else Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+            .expanduser()
+            .resolve()
             / "opencode"
         )
         self.watchdog_interval_sec = watchdog_interval_sec
@@ -575,6 +594,7 @@ class OpencodeJobManager:
         self._launches_drained = asyncio.Event()
         self._launches_drained.set()
         self._active_replay_threads: set[asyncio.Future[None]] = set()
+        self._model_tasks: set[asyncio.Task[Any]] = set()
 
     def _close_state_root_fd(self) -> None:
         if self._state_root_fd is not None:
@@ -796,6 +816,7 @@ class OpencodeJobManager:
         *,
         job_id: str | None = None,
         call_chain_env: dict[str, str] | None = None,
+        read_only: bool = False,
     ) -> dict[str, str]:
         extra: dict[str, str] = {}
         if job_id:
@@ -804,7 +825,42 @@ class OpencodeJobManager:
                 extra[STATE_ENV_VAR] = self._state_id
         if call_chain_env:
             extra.update(call_chain_env)
-        return build_child_env(binary_bin_dirs(opencode_bin), extra_env=extra or None)
+        env = build_child_env(binary_bin_dirs(opencode_bin), extra_env=extra or None)
+        if read_only:
+            # Enforce hard write/shell denies via OPENCODE_CONFIG_CONTENT on top of `--agent plan`.
+            cfg: dict[str, Any] = {}
+            raw_existing = env.get("OPENCODE_CONFIG_CONTENT")
+            if raw_existing:
+                try:
+                    parsed = json.loads(raw_existing)
+                    if isinstance(parsed, dict):
+                        cfg = parsed
+                except (json.JSONDecodeError, ValueError, RecursionError):
+                    cfg = {}
+            perms = cfg.get("permissions")
+            merged = list(perms) if isinstance(perms, list) else []
+            merged.extend(READ_ONLY_PERMISSION_RULES)
+            cfg["permissions"] = merged
+            env["OPENCODE_CONFIG_CONTENT"] = json.dumps(cfg)
+        return env
+
+    def _native_session_exists(self, session_id: str) -> bool | None:
+        """Fast read-only SQLite check for session existence in opencode.db; returns None if unavailable."""
+        if not self._explicit_data_dir and self._explicit_opencode_bin is not None:
+            return None
+        db_path = self._data_dir / "opencode.db"
+        try:
+            if not db_path.is_file():
+                return None
+            uri = f"{db_path.resolve().as_uri()}?mode=ro"
+            con = sqlite3.connect(uri, uri=True, timeout=0.5)
+            try:
+                row = con.execute("SELECT 1 FROM session WHERE id = ? LIMIT 1", (session_id,)).fetchone()
+                return row is not None
+            finally:
+                con.close()
+        except (sqlite3.Error, OSError):
+            return None
 
     def _evict_old_terminal_jobs(self) -> None:
         terminal = [
@@ -964,12 +1020,22 @@ class OpencodeJobManager:
         self, query: str = "", provider: str = "", limit: int = 30
     ) -> dict[str, Any]:
         """List available OpenCode models via `opencode models --standalone` + non-secret config defaults."""
+        if self._shutting_down:
+            raise RuntimeError("OpencodeJobManager is shutting down; refusing list_models.")
         opencode_bin = self._opencode_bin()
         env = self._child_env(opencode_bin)
-        rc, out_b, err_b = await asyncio.wait_for(
-            self._run_short_cli([opencode_bin, "models", "--standalone"], env),
-            timeout=20.0,
+        task = asyncio.create_task(
+            self._run_short_cli([opencode_bin, "models", "--standalone"], env)
         )
+        self._model_tasks.add(task)
+        task.add_done_callback(self._model_tasks.discard)
+        try:
+            rc, out_b, err_b = await asyncio.wait_for(task, timeout=20.0)
+        except BaseException:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
         if rc != 0:
             raise RuntimeError(
                 f"opencode models failed (exit {rc}): {err_b.decode('utf-8', errors='replace').strip()}"
@@ -1130,13 +1196,14 @@ class OpencodeJobManager:
             idle_timeout_sec=idle_timeout_sec,
         )
 
+        effective_auto_approve = False if read_only else auto_approve
         opencode_bin = self._opencode_bin()
         job_id = f"opencode-{uuid.uuid4().hex[:16]}"
         job_dir, job_dir_fd = self._create_job_dir(job_id)
 
         try:
             argv = [opencode_bin, "run", "--standalone", "--format", "json", "--archived"]
-            if auto_approve:
+            if effective_auto_approve:
                 argv.append("--auto")
             if effective_model:
                 argv.extend(["--model", effective_model])
@@ -1168,7 +1235,7 @@ class OpencodeJobManager:
             variant=clean_variant,
             agent=effective_agent,
             read_only=read_only,
-            auto_approve=auto_approve,
+            auto_approve=effective_auto_approve,
             idle_timeout_sec=idle_timeout_sec,
             call_chain_env=call_chain_env,
         )
@@ -1224,7 +1291,7 @@ class OpencodeJobManager:
             eff_variant_in = prior.get("requested_variant")
         eff_agent_in = prior.get("requested_agent")
         eff_read_only = bool(prior.get("read_only", False))
-        eff_auto_approve = bool(prior.get("auto_approve", True))
+        eff_auto_approve = False if eff_read_only else bool(prior.get("auto_approve", True))
         eff_idle = (
             idle_timeout_sec
             if idle_timeout_sec is not None
@@ -1248,6 +1315,11 @@ class OpencodeJobManager:
             files=None,
             idle_timeout_sec=eff_idle,
         )
+
+        if self._native_session_exists(sid_str) is False:
+            raise ValueError(
+                f"OpenCode session '{sid_str}' no longer exists in local storage."
+            )
 
         # Acquire cross-process flock BEFORE any await so concurrent resumes cannot race.
         if not self._reservations.try_acquire(sid_str):
@@ -1307,6 +1379,7 @@ class OpencodeJobManager:
             parent_session_id=sid_str,
             session_id=None if mode == "fork" else sid_str,
             reserved_session_id=sid_str,
+            release_initial_on_new_session=(mode == "fork"),
             call_chain_env=call_chain_env,
         )
 
@@ -1331,6 +1404,7 @@ class OpencodeJobManager:
         parent_session_id: str | None = None,
         session_id: str | None = None,
         reserved_session_id: str | None = None,
+        release_initial_on_new_session: bool = False,
         call_chain_env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         self._inflight_launches += 1
@@ -1347,7 +1421,12 @@ class OpencodeJobManager:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=self._child_env(opencode_bin, job_id=job_id, call_chain_env=call_chain_env),
+                env=self._child_env(
+                    opencode_bin,
+                    job_id=job_id,
+                    call_chain_env=call_chain_env,
+                    read_only=read_only,
+                ),
                 start_new_session=True,
                 limit=DEFAULT_STREAM_LIMIT,
             )
@@ -1385,7 +1464,12 @@ class OpencodeJobManager:
             self._jobs[job_id] = job
             job.persist(force=True)
             job.supervisor_task = asyncio.create_task(
-                self._supervise_job(job, prompt=prompt, initial_reserved_sid=reserved_session_id)
+                self._supervise_job(
+                    job,
+                    prompt=prompt,
+                    initial_reserved_sid=reserved_session_id,
+                    release_initial_on_new_session=release_initial_on_new_session,
+                )
             )
 
             def _on_supervisor_done(
@@ -1523,6 +1607,7 @@ class OpencodeJobManager:
         *,
         prompt: str,
         initial_reserved_sid: str | None = None,
+        release_initial_on_new_session: bool = False,
     ) -> None:
         proc = job.proc
         assert proc is not None and proc.stdout is not None and proc.stderr is not None
@@ -1660,13 +1745,28 @@ class OpencodeJobManager:
                         ):
                             oversized_after_final_text = False
                     discovered_sid = job.telemetry.session_id
-                    first_session = bool(discovered_sid and discovered_sid != job.session_id)
+                    is_bound_sid = (
+                        not release_initial_on_new_session
+                        or not initial_reserved_sid
+                        or discovered_sid != initial_reserved_sid
+                    )
+                    first_session = bool(
+                        discovered_sid and discovered_sid != job.session_id and is_bound_sid
+                    )
                     if first_session and discovered_sid is not None:
                         job.session_id = discovered_sid
                         if discovered_sid not in reserved_sessions and self._reservations.try_acquire(
                             discovered_sid
                         ):
                             reserved_sessions.add(discovered_sid)
+                        if (
+                            release_initial_on_new_session
+                            and initial_reserved_sid
+                            and discovered_sid != initial_reserved_sid
+                            and initial_reserved_sid in reserved_sessions
+                        ):
+                            self._reservations.release(initial_reserved_sid)
+                            reserved_sessions.discard(initial_reserved_sid)
                     if first_session or milestone:
                         try:
                             job.persist(force=first_session)
@@ -2099,7 +2199,8 @@ class OpencodeJobManager:
             if idle_timeout_sec is not None:
                 if idle_timeout_sec < 0:
                     raise ValueError("idle_timeout_sec must be >= 0.")
-                job.idle_timeout_sec = idle_timeout_sec
+                if not job.done_event.is_set():
+                    job.idle_timeout_sec = idle_timeout_sec
             if progress_cb is not None and not job.done_event.is_set():
                 job.progress_callbacks.append(progress_cb)
             try:
@@ -2501,6 +2602,12 @@ class OpencodeJobManager:
         """Terminate all active/unterminated jobs, drain launches & replays, and release resources."""
         self._shutting_down = True
         await self._launches_drained.wait()
+        while self._model_tasks:
+            pending_models = list(self._model_tasks)
+            for t in pending_models:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*pending_models, return_exceptions=True)
 
         for _ in range(3):
             active = [

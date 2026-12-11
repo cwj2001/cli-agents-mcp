@@ -1,11 +1,11 @@
 # cli-agents-mcp
 
-Lean, zero-bloat async MCP servers for orchestrating terminal coding agent CLIs (**`omp`**, **`codex`**, **`pi`**, **`opencode`**) from Antigravity (`agy`) or any MCP client.
+Lean, zero-bloat async MCP servers for orchestrating terminal coding agent CLIs (**`omp`**, **`codex`**, **`pi`**, **`opencode`**, **`claude`**) from Antigravity (`agy`) or any MCP client.
 
 ## Design Principles
 
 - **One repo, one independent MCP server per CLI**: enable/disable each CLI independently in `mcp_config.json` with lazy loading so unused CLIs cost zero schema tokens.
-- **No lowest-common-denominator abstraction**: `runtime.py` shares only process/streaming/watchdog/persistence primitives; each CLI keeps its exact native controls (`omp` thinking/preset/read_only/max_cost/restore, `codex` reasoning_effort/sandbox/worktree/review/output_schema, `pi` thinking/read_only/tools/offline/fork, `opencode` model#variant/agent/read_only/worktree/files/fork).
+- **No lowest-common-denominator abstraction**: `runtime.py` shares only process/streaming/watchdog/persistence primitives; each CLI keeps its exact native controls (`omp` thinking/preset/read_only/max_cost/restore, `codex` reasoning_effort/sandbox/worktree/review/output_schema, `pi` thinking/read_only/tools/offline/fork, `opencode` model#variant/agent/read_only/worktree/files/fork, `claude` effort/permission_mode/read_only/tools/max_budget/worktree/fork).
 - **Zero prompt bloat**: passes `prompt` verbatim via stdin (no wrapper prompts), strips raw JSONL / encrypted thinking signatures from returned telemetry.
 - **Idle-liveness over hard timeout**: keeps running as long as events/stderr arrive; only triggers `stalled` after `idle_timeout_sec` of silence while preserving session/thread IDs for resume.
 - **Hard recursion guard**: `CLI_AGENTS_MCP_CALL_CHAIN` and `CLI_AGENTS_MCP_MAX_DEPTH` (default `2`, with `/proc` ancestor fallback) block cyclic or overly deep nested CLI calls across all adapters.
@@ -18,7 +18,8 @@ src/cli_agents_mcp/
 ├── omp/            # python3 -m cli_agents_mcp.omp
 ├── codex/          # python3 -m cli_agents_mcp.codex
 ├── pi/             # python3 -m cli_agents_mcp.pi
-└── opencode/       # python3 -m cli_agents_mcp.opencode
+├── opencode/       # python3 -m cli_agents_mcp.opencode
+└── claude/         # python3 -m cli_agents_mcp.claude
 ```
 
 ## Tools
@@ -50,11 +51,19 @@ src/cli_agents_mcp/
 
 ### `opencode` (`python3 -m cli_agents_mcp.opencode`)
 - `opencode_models` — compact `provider/model` selectors from `opencode models --standalone` and non-secret config defaults
-- `opencode_start` — non-blocking `opencode run --standalone --format json` run (`model`, `variant`, `agent`, `read_only` -> `plan`, `auto_approve`, `worktree`, `files`, `idle_timeout_sec`)
+- `opencode_start` — non-blocking `opencode run --standalone --format json` run (`model`, `variant`, `agent`, `read_only` -> `plan` with write/shell denied & no `--auto`, `auto_approve`, `worktree`, `files`, `idle_timeout_sec`)
 - `opencode_wait` — event-driven wait with live MCP progress updates
 - `opencode_status` — live telemetry or job list
 - `opencode_resume` — continue (`mode="continue"`) or fork (`mode="fork"`) an existing `session_id`
 - `opencode_cancel` — clean process-group termination while keeping `session_id`
+
+### `claude` (`python3 -m cli_agents_mcp.claude`)
+- `claude_models` — non-secret configured defaults/aliases from `~/.claude/settings.json`, valid effort levels, and permission modes
+- `claude_start` — non-blocking `claude -p --output-format stream-json --verbose --include-partial-messages` run (`model`, `effort`, `read_only` -> `plan` + `Read,Grep,Glob` + `--strict-mcp-config`, `permission_mode`, `tools`, `allowed_tools`, `no_mcp`, `max_budget_usd`, `add_dirs`, `worktree`, `idle_timeout_sec`)
+- `claude_wait` — event-driven wait with live MCP progress updates
+- `claude_status` — live telemetry or job list
+- `claude_resume` — continue (`mode="continue"`), restore (`mode="restore"`), or fork (`mode="fork"`) a session
+- `claude_cancel` — clean process-group termination while keeping `session_id`
 
 ## Antigravity (`agy`) Configuration
 
@@ -109,6 +118,18 @@ Add to `~/.gemini/config/mcp_config.json`:
       "timeoutSeconds": -1,
       "tools": {
         "opencode_wait": { "background": "always" }
+      }
+    },
+    "claude": {
+      "command": "/home/dev/.local/share/mise/installs/python/latest/bin/python3",
+      "args": ["-m", "cli_agents_mcp.claude"],
+      "env": {
+        "PYTHONPATH": "/home/dev/workspace/agy/cli-agents-mcp/src",
+        "CLAUDE_BIN": "/home/dev/.local/share/mise/installs/node/latest/bin/claude"
+      },
+      "timeoutSeconds": -1,
+      "tools": {
+        "claude_wait": { "background": "always" }
       }
     }
   }

@@ -342,10 +342,13 @@ async def test_pi_start_wait_status_resume_fork_and_validation(
         assert rec["job_id"] == handle["job_id"]
         assert rec["state_id"] == mgr._state_id
 
-        # Status single & list
+        # Status single & list, plus wait() on finished job must not mutate idle_timeout_sec
         st = mgr.status(handle["job_id"])
         assert st["state"] == "done"
         assert st["session_id"] == res["session_id"]
+        orig_idle = st["idle_timeout_sec"]
+        await mgr.wait(handle["job_id"], idle_timeout_sec=7)
+        assert mgr.status(handle["job_id"])["idle_timeout_sec"] == orig_idle
         lst = mgr.status()
         assert any(j["job_id"] == handle["job_id"] for j in lst["jobs"])
 

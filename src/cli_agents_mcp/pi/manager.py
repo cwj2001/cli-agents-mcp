@@ -2244,7 +2244,8 @@ class PiJobManager:
             if idle_timeout_sec is not None:
                 if idle_timeout_sec < 0:
                     raise ValueError("idle_timeout_sec must be >= 0.")
-                job.idle_timeout_sec = idle_timeout_sec
+                if not job.done_event.is_set():
+                    job.idle_timeout_sec = idle_timeout_sec
             if progress_cb is not None and not job.done_event.is_set():
                 job.progress_callbacks.append(progress_cb)
             try:

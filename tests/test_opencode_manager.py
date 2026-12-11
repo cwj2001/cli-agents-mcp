@@ -6,9 +6,11 @@ import asyncio
 import errno
 import json
 import os
+import sqlite3
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -62,7 +64,10 @@ if "MODE=STALL" in prompt:
     time.sleep(30)
     sys.exit(0)
 
-if "MODE=LEAK_CHILD" in prompt:
+if "MODE=SLOW_FORK" in prompt:
+    time.sleep(1.0)
+    final = "FORK_SLOW_DONE:" + sid
+elif "MODE=LEAK_CHILD" in prompt:
     subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     final = "OPENCODE_LEAK_CLEANED"
 elif "MODE=FAIL_ERROR_EXIT0" in prompt:
@@ -102,7 +107,7 @@ elif "MODE=ECHO_CALL_CHAIN" in prompt:
     )
 else:
     emit({{"type": "tool_use", "timestamp": 1100, "sessionID": sid, "part": {{"partID": "prt_u1", "id": "call_1", "tool": "edit", "state": {{"status": "completed", "input": {{"path": "app.py"}}, "metadata": {{"metadata": {{"files": [{{"file": "app.py"}}]}}}}, "time": {{"start": 1050, "end": 1100}}}}}}}})
-    final = "RUN_OK:" + prompt + "|ARGV:" + " ".join(args)
+    final = "RUN_OK:" + prompt + "|ARGV:" + " ".join(args) + "|CFG:" + os.environ.get("OPENCODE_CONFIG_CONTENT", "")
 
 emit({{"type": "text", "timestamp": 1200, "sessionID": sid, "part": {{"id": "prt_t1", "sessionID": sid, "messageID": "msg_1", "type": "text", "text": final}}}})
 emit({{"type": "step_finish", "timestamp": 1300, "sessionID": sid, "part": {{"id": "prt_f1", "sessionID": sid, "messageID": "msg_1", "type": "step-finish", "reason": "stop", "cost": 0.001, "tokens": {{"input": 200, "output": 30, "reasoning": 5, "cache": {{"read": 50, "write": 0}}}}}}}})
@@ -182,32 +187,57 @@ async def test_opencode_start_resume_fork_flags_validation_and_recursion_guard(
     assert res["state"] == "done"
     assert res["session_id"] == "ses_new_001"
     assert res["touched_files"] == ["app.py"]
-    assert "--standalone --format json --archived --auto" in res["final_text"]
+    assert "--standalone --format json --archived" in res["final_text"]
+    assert "--auto" not in res["final_text"]
+    assert '"action": "bash", "resource": "*", "effect": "deny"' in res["final_text"]
+    assert '"action": "edit", "resource": "*", "effect": "deny"' in res["final_text"]
     assert "--model openai/gpt-6.2-sol#high" in res["final_text"]
     assert "--agent plan" in res["final_text"]
     assert "--worktree review-wt" in res["final_text"]
     assert f"--file {attached.resolve()}" in res["final_text"]
 
-    # 2. Resume continue inherits model/agent/read_only and overrides variant cleanly
+    # wait() on finished job must NOT mutate job.idle_timeout_sec
+    orig_idle = mgr.status(started["job_id"])["idle_timeout_sec"]
+    await mgr.wait(started["job_id"], idle_timeout_sec=7)
+    assert mgr.status(started["job_id"])["idle_timeout_sec"] == orig_idle
+
+    # 2. Resume continue inherits model/agent/read_only (still no --auto + deny perms) and overrides variant cleanly
     cont = await mgr.resume(job_id=started["job_id"], prompt="follow up", mode="continue", variant="low")
     cont_res = await mgr.wait(cont["job_id"])
     assert cont_res["state"] == "done"
     assert cont_res["session_id"] == "ses_new_001"
     assert "--session ses_new_001" in cont_res["final_text"]
+    assert "--auto" not in cont_res["final_text"]
+    assert '"action": "write", "resource": "*", "effect": "deny"' in cont_res["final_text"]
     assert "--fork" not in cont_res["final_text"]
     assert "--worktree" not in cont_res["final_text"]
     assert "--model openai/gpt-6.2-sol#low" in cont_res["final_text"]
     assert "--agent plan" in cont_res["final_text"]
 
-    # 3. Resume fork passes --session + --fork + --archived and records the new forked session_id
-    forked = await mgr.resume(job_id=started["job_id"], prompt="explore branch", mode="fork")
-    fork_res = await mgr.wait(forked["job_id"])
+    # 3. Resume fork releases parent lock once new forked session_id binds so parent can run concurrently
+    forked = await mgr.resume(job_id=started["job_id"], prompt="MODE=SLOW_FORK", mode="fork")
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if mgr.status(forked["job_id"]).get("session_id") == "ses_new_001-forked":
+            break
+        await asyncio.sleep(0.02)
+    assert mgr.status(forked["job_id"]).get("session_id") == "ses_new_001-forked"
+    # Parent session is immediately free for continue while forked branch is still running!
+    concurrent_parent = await mgr.resume(job_id=started["job_id"], prompt="parent concurrent", mode="continue")
+    cp_res, fork_res = await asyncio.gather(
+        mgr.wait(concurrent_parent["job_id"]),
+        mgr.wait(forked["job_id"]),
+    )
+    assert cp_res["state"] == "done"
     assert fork_res["state"] == "done"
     assert fork_res["session_id"] == "ses_new_001-forked"
-    assert "--archived" in fork_res["final_text"]
-    assert "--session ses_new_001 --fork" in fork_res["final_text"]
 
-    # 4. auto_approve=False omits --auto
+    # 4. Writable start defaults auto_approve=True (--auto present); auto_approve=False omits --auto
+    writable = await mgr.start(prompt="writable run", cwd=str(repo))
+    writable_res = await mgr.wait(writable["job_id"])
+    assert "--auto" in writable_res["final_text"]
+    assert '"effect": "deny"' not in writable_res["final_text"]
+
     no_auto = await mgr.start(prompt="no auto", cwd=str(repo), auto_approve=False)
     no_auto_res = await mgr.wait(no_auto["job_id"])
     assert "--auto" not in no_auto_res["final_text"]
@@ -274,6 +304,53 @@ async def test_opencode_start_resume_fork_flags_validation_and_recursion_guard(
     await mgr.shutdown()
     with pytest.raises(RuntimeError, match="shutting down"):
         await mgr.start(prompt="after shutdown", cwd=str(repo))
+    with pytest.raises(RuntimeError, match="shutting down"):
+        await mgr.list_models()
+
+
+@pytest.mark.asyncio
+async def test_opencode_config_dir_env_and_sqlite_session_existence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _make_fake_opencode(tmp_path)
+    repo = tmp_path / "repo_db"
+    repo.mkdir()
+    env_cfg = tmp_path / "env_cfg"
+    env_cfg.mkdir()
+    (env_cfg / "opencode.json").write_text(json.dumps({"model": "openai/env-model"}), encoding="utf-8")
+    monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(env_cfg))
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    db = data_dir / "opencode.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE session (id TEXT PRIMARY KEY)")
+    con.execute("INSERT INTO session (id) VALUES (?)", ("ses_new_001",))
+    con.commit()
+    con.close()
+
+    mgr = OpencodeJobManager(state_dir=tmp_path / "state_db", opencode_bin=str(fake), data_dir=data_dir)
+    try:
+        models = await mgr.list_models()
+        assert models["configured"] == {"model": "openai/env-model"}
+
+        h1 = await mgr.start(prompt="initial", cwd=str(repo))
+        r1 = await mgr.wait(h1["job_id"])
+        assert r1["session_id"] == "ses_new_001"
+
+        # Existing session in opencode.db resumes cleanly
+        h2 = await mgr.resume(job_id=h1["job_id"], prompt="still there")
+        assert (await mgr.wait(h2["job_id"]))["state"] == "done"
+
+        # Delete session from opencode.db -> resume rejects cleanly before spawning
+        con = sqlite3.connect(db)
+        con.execute("DELETE FROM session WHERE id = ?", ("ses_new_001",))
+        con.commit()
+        con.close()
+        with pytest.raises(ValueError, match="no longer exists in local storage"):
+            await mgr.resume(job_id=h1["job_id"], prompt="gone")
+    finally:
+        await mgr.shutdown()
 
 
 @pytest.mark.asyncio
