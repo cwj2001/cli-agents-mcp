@@ -14,7 +14,7 @@ import signal
 import stat
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import IO, Any
@@ -32,6 +32,9 @@ READER_EOF_GRACE_SEC = 2.0
 TERMINAL_STATES = {"done", "failed", "stalled", "cancelled", "cost_limit"}
 JOB_ENV_VAR = "CLI_AGENTS_MCP_JOB_ID"
 STATE_ENV_VAR = "CLI_AGENTS_MCP_STATE_ID"
+CALL_CHAIN_ENV_VAR = "CLI_AGENTS_MCP_CALL_CHAIN"
+MAX_DEPTH_ENV_VAR = "CLI_AGENTS_MCP_MAX_DEPTH"
+DEFAULT_MAX_CALL_DEPTH = 2
 OVERSIZED_PREFIX_BYTES = 1024
 REPLAY_PREFILTER_BYTES = 64 * 1024
 REPLAY_HEADER_SCAN_BYTES = 1024
@@ -77,6 +80,38 @@ def safe_float(value: Any, default: float = 0.0) -> float:
     except (TypeError, ValueError, OverflowError):
         return default
     return out if math.isfinite(out) else default
+
+
+def guard_and_extend_call_chain(
+    cli_name: str, env: Mapping[str, str] | None = None
+) -> str:
+    """Block direct/indirect recursive CLI cycles and excessive nesting; return extended call chain."""
+    source = os.environ if env is None else env
+    token = cli_name.strip().lower()
+    raw_chain = str(source.get(CALL_CHAIN_ENV_VAR, "") or "")
+    chain = [part.strip().lower() for part in raw_chain.split(",") if part.strip()]
+
+    raw_max = source.get(MAX_DEPTH_ENV_VAR)
+    max_depth = DEFAULT_MAX_CALL_DEPTH
+    if raw_max is not None and str(raw_max).strip() != "":
+        try:
+            parsed = int(str(raw_max).strip())
+            if parsed >= 0:
+                max_depth = parsed
+        except ValueError:
+            pass
+
+    if token in chain:
+        raise ValueError(
+            f"Recursive CLI invocation blocked: '{cli_name}' is already active in "
+            f"{CALL_CHAIN_ENV_VAR}='{raw_chain}'."
+        )
+    if len(chain) >= max_depth:
+        raise ValueError(
+            f"Nested CLI call depth limit exceeded "
+            f"({len(chain)} >= {MAX_DEPTH_ENV_VAR}={max_depth}; chain='{raw_chain}')."
+        )
+    return ",".join([*chain, token])
 
 
 def _abspath_no_symlink(raw: str | Path) -> Path:
@@ -368,9 +403,6 @@ def verify_artifact_path_matches_fd(
     return verify_path_matches_ident(stat_regular_ident_at(dir_fd, filename), advertised_path)
 
 
-OVERSIZED_TAIL_WINDOW_BYTES = 512
-
-
 def iter_matching_jsonl_file(
     fobj: IO[bytes],
     needles: tuple[bytes, ...],
@@ -379,7 +411,8 @@ def iter_matching_jsonl_file(
     exclude_header_needles: tuple[bytes, ...] = (),
     header_filter: Callable[[bytes], bool] | None = None,
     oversized_match_needles: tuple[bytes, ...] = (),
-    oversized_exclude_tail_needles: tuple[bytes, ...] = (),
+    oversized_exclude_needles: tuple[bytes, ...] = (),
+    oversized_exclude_header_guard: Callable[[bytes], bool] | None = None,
     on_oversized_match: Callable[[bytes], None] | None = None,
     on_read_error: Callable[[OSError], None] | None = None,
 ) -> Iterator[dict[str, Any]]:
@@ -387,33 +420,41 @@ def iter_matching_jsonl_file(
 
     Takes ownership of closing fobj via `with fobj:`. Lines exceeding REPLAY_PREFILTER_BYTES
     whose header fails matching are discarded in O(1) memory. Matching lines exceeding
-    max_line_bytes invoke on_oversized_match(prefix) (if oversized_match_needles is supplied,
-    only when at least one needle appears anywhere in the skipped line and its trailing 512-byte
-    tail_window does not match oversized_exclude_tail_needles). Any OSError during reads invokes
-    on_read_error(exc) so callers never treat an aborted partial replay as authoritative.
+    max_line_bytes invoke on_oversized_match(prefix) (when oversized_match_needles is supplied,
+    only if at least one match needle appears anywhere in the skipped line via O(1) overlap scan,
+    and no needle in oversized_exclude_needles appears unless oversized_exclude_header_guard(prefix)
+    already confirmed the record is an assistant message). Any OSError invokes on_read_error(exc).
     """
     buf = bytearray()
     skipping = False
     header_checked = False
     skip_scanning = False
     skip_matched = False
+    skip_check_exclude = False
+    skip_excluded = False
     skip_prefix = b""
     skip_tail = b""
-    skip_end_tail = b""
-    tail_overlap = max((len(n) - 1 for n in oversized_match_needles), default=0)
+    skip_ex_tail = b""
+    match_overlap = max((len(n) - 1 for n in oversized_match_needles), default=0)
+    exclude_overlap = max((len(n) - 1 for n in oversized_exclude_needles), default=0)
 
     def _header_matches(header: bytes) -> bool:
         if header_filter is not None:
             return header_filter(header)
         return any(n in header for n in needles) and not any(ex in header for ex in exclude_header_needles)
 
-    def _scan_for_oversized_needle(data: bytes) -> bool:
+    def _scan_match(data: bytes) -> bool:
         return any(n in data for n in oversized_match_needles)
 
-    def _tail_excluded(tail: bytes) -> bool:
-        return bool(oversized_exclude_tail_needles) and any(
-            ex in tail for ex in oversized_exclude_tail_needles
-        )
+    def _scan_exclude(data: bytes) -> bool:
+        return any(ex in data for ex in oversized_exclude_needles)
+
+    def _should_check_exclude(prefix: bytes) -> bool:
+        if not oversized_exclude_needles:
+            return False
+        if oversized_exclude_header_guard is not None and oversized_exclude_header_guard(prefix):
+            return False
+        return True
 
     try:
         with fobj:
@@ -430,35 +471,48 @@ def iter_matching_jsonl_file(
                             if skip_scanning:
                                 if not skip_matched:
                                     window = skip_tail + rem
-                                    if _scan_for_oversized_needle(window):
+                                    if _scan_match(window):
                                         skip_matched = True
                                         skip_tail = b""
-                                    elif tail_overlap > 0:
-                                        skip_tail = window[-tail_overlap:]
-                                if oversized_exclude_tail_needles:
-                                    skip_end_tail = (skip_end_tail + rem)[-OVERSIZED_TAIL_WINDOW_BYTES:]
+                                    elif match_overlap > 0:
+                                        skip_tail = window[-match_overlap:]
+                                if skip_check_exclude and not skip_excluded:
+                                    ex_window = skip_ex_tail + rem
+                                    if _scan_exclude(ex_window):
+                                        skip_excluded = True
+                                        skip_ex_tail = b""
+                                    elif exclude_overlap > 0:
+                                        skip_ex_tail = ex_window[-exclude_overlap:]
                         else:
                             if len(buf) + len(rem) > max_line_bytes:
                                 prefix = bytes(buf[:REPLAY_HEADER_SCAN_BYTES])
                                 if len(prefix) < REPLAY_HEADER_SCAN_BYTES:
                                     prefix += rem[: REPLAY_HEADER_SCAN_BYTES - len(prefix)]
                                 if on_oversized_match is not None and _header_matches(prefix):
-                                    if oversized_match_needles:
+                                    need_scan = bool(oversized_match_needles) or _should_check_exclude(prefix)
+                                    if need_scan:
                                         skip_scanning = True
                                         skip_prefix = prefix
-                                        buf_tail = bytes(buf[-tail_overlap:]) if tail_overlap > 0 else b""
-                                        if _scan_for_oversized_needle(bytes(buf)) or _scan_for_oversized_needle(
-                                            buf_tail + rem
-                                        ):
+                                        buf_bytes = bytes(buf)
+                                        if oversized_match_needles:
+                                            buf_tail = bytes(buf[-match_overlap:]) if match_overlap > 0 else b""
+                                            if _scan_match(buf_bytes) or _scan_match(buf_tail + rem):
+                                                skip_matched = True
+                                                skip_tail = b""
+                                            elif match_overlap > 0:
+                                                skip_tail = (buf_tail + rem)[-match_overlap:]
+                                        else:
                                             skip_matched = True
-                                            skip_tail = b""
-                                        elif tail_overlap > 0:
-                                            combined_tail = buf_tail + rem
-                                            skip_tail = combined_tail[-tail_overlap:]
-                                        if oversized_exclude_tail_needles:
-                                            skip_end_tail = (
-                                                bytes(buf[-OVERSIZED_TAIL_WINDOW_BYTES:]) + rem
-                                            )[-OVERSIZED_TAIL_WINDOW_BYTES:]
+                                        skip_check_exclude = _should_check_exclude(prefix)
+                                        if skip_check_exclude:
+                                            ex_buf_tail = (
+                                                bytes(buf[-exclude_overlap:]) if exclude_overlap > 0 else b""
+                                            )
+                                            if _scan_exclude(buf_bytes) or _scan_exclude(ex_buf_tail + rem):
+                                                skip_excluded = True
+                                                skip_ex_tail = b""
+                                            elif exclude_overlap > 0:
+                                                skip_ex_tail = (ex_buf_tail + rem)[-exclude_overlap:]
                                     else:
                                         on_oversized_match(prefix)
                                 skipping = True
@@ -477,25 +531,24 @@ def iter_matching_jsonl_file(
                     start = nl + 1
                     if skipping:
                         if skip_scanning:
-                            if not skip_matched and _scan_for_oversized_needle(skip_tail + part):
+                            if not skip_matched and _scan_match(skip_tail + part):
                                 skip_matched = True
-                            final_tail = (
-                                (skip_end_tail + part)[-OVERSIZED_TAIL_WINDOW_BYTES:]
-                                if oversized_exclude_tail_needles
-                                else b""
-                            )
                             if (
-                                skip_matched
-                                and not _tail_excluded(final_tail)
-                                and on_oversized_match is not None
+                                skip_check_exclude
+                                and not skip_excluded
+                                and _scan_exclude(skip_ex_tail + part)
                             ):
+                                skip_excluded = True
+                            if skip_matched and not skip_excluded and on_oversized_match is not None:
                                 on_oversized_match(skip_prefix)
                         skipping = False
                         skip_scanning = False
                         skip_matched = False
+                        skip_check_exclude = False
+                        skip_excluded = False
                         skip_prefix = b""
                         skip_tail = b""
-                        skip_end_tail = b""
+                        skip_ex_tail = b""
                         header_checked = False
                         buf.clear()
                         continue
@@ -504,21 +557,16 @@ def iter_matching_jsonl_file(
                         if len(prefix) < REPLAY_HEADER_SCAN_BYTES:
                             prefix += part[: REPLAY_HEADER_SCAN_BYTES - len(prefix)]
                         if on_oversized_match is not None and _header_matches(prefix):
+                            buf_bytes = bytes(buf)
+                            matched = True
                             if oversized_match_needles:
-                                buf_tail = bytes(buf[-tail_overlap:]) if tail_overlap > 0 else b""
-                                final_tail = (
-                                    (bytes(buf[-OVERSIZED_TAIL_WINDOW_BYTES:]) + part)[
-                                        -OVERSIZED_TAIL_WINDOW_BYTES:
-                                    ]
-                                    if oversized_exclude_tail_needles
-                                    else b""
-                                )
-                                if (
-                                    _scan_for_oversized_needle(bytes(buf))
-                                    or _scan_for_oversized_needle(buf_tail + part)
-                                ) and not _tail_excluded(final_tail):
-                                    on_oversized_match(prefix)
-                            else:
+                                buf_tail = bytes(buf[-match_overlap:]) if match_overlap > 0 else b""
+                                matched = _scan_match(buf_bytes) or _scan_match(buf_tail + part)
+                            excluded = False
+                            if matched and _should_check_exclude(prefix):
+                                ex_buf_tail = bytes(buf[-exclude_overlap:]) if exclude_overlap > 0 else b""
+                                excluded = _scan_exclude(buf_bytes) or _scan_exclude(ex_buf_tail + part)
+                            if matched and not excluded:
                                 on_oversized_match(prefix)
                         buf.clear()
                         header_checked = False
@@ -537,7 +585,7 @@ def iter_matching_jsonl_file(
                 skipping
                 and skip_scanning
                 and skip_matched
-                and not _tail_excluded(skip_end_tail)
+                and not skip_excluded
                 and on_oversized_match is not None
             ):
                 on_oversized_match(skip_prefix)
@@ -562,7 +610,8 @@ def iter_matching_jsonl_fd(
     exclude_header_needles: tuple[bytes, ...] = (),
     header_filter: Callable[[bytes], bool] | None = None,
     oversized_match_needles: tuple[bytes, ...] = (),
-    oversized_exclude_tail_needles: tuple[bytes, ...] = (),
+    oversized_exclude_needles: tuple[bytes, ...] = (),
+    oversized_exclude_header_guard: Callable[[bytes], bool] | None = None,
     on_oversized_match: Callable[[bytes], None] | None = None,
     on_read_error: Callable[[OSError], None] | None = None,
 ) -> Iterator[dict[str, Any]]:
@@ -582,7 +631,8 @@ def iter_matching_jsonl_fd(
         exclude_header_needles=exclude_header_needles,
         header_filter=header_filter,
         oversized_match_needles=oversized_match_needles,
-        oversized_exclude_tail_needles=oversized_exclude_tail_needles,
+        oversized_exclude_needles=oversized_exclude_needles,
+        oversized_exclude_header_guard=oversized_exclude_header_guard,
         on_oversized_match=on_oversized_match,
         on_read_error=on_read_error,
     )
@@ -1549,7 +1599,7 @@ def _open_verified_single_pidfd(
         if leader_start_time is not None and start_ticks != leader_start_time:
             return False
         env_ok = job_id is not None and _proc_has_job_marker(pid, job_id, state_id=state_id)
-        direct_child_ok = allow_direct_child and ppid == my_pid
+        direct_child_ok = allow_direct_child and leader_start_time is not None and ppid == my_pid
         return env_ok or direct_child_ok
 
     info1 = _read_linux_proc_stat(pid)
@@ -1587,27 +1637,10 @@ def _signal_verified_owned_fallback(
     proc: asyncio.subprocess.Process,
     leader_start_time: int | None = None,
 ) -> None:
-    """Safe pidfd-unavailable fallback ONLY for an unreaped direct child leader (never scans /proc for os.kill)."""
-    _ = pgid
+    """Safe pidfd-unavailable fallback via CPython transport proc.terminate()/kill() (no racy /proc+killpg)."""
+    _ = pgid, leader_start_time
     if proc.returncode is not None:
         return
-    if has_linux_proc():
-        info = _read_linux_proc_stat(proc.pid)
-        if (
-            info is None
-            or info[0] in ("Z", "X")
-            or info[1] != os.getpid()
-            or (leader_start_time is not None and info[3] != leader_start_time)
-        ):
-            return
-    if proc.returncode is not None:
-        return
-    if proc.pid > 0:
-        try:
-            os.killpg(proc.pid, sig)
-            return
-        except OSError:
-            pass
     try:
         if sig == signal.SIGKILL:
             proc.kill()

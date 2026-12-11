@@ -17,7 +17,9 @@ import pytest
 from cli_agents_mcp.codex import manager as codex_manager_mod
 from cli_agents_mcp.codex.manager import CodexJobManager
 from cli_agents_mcp.runtime import (
+    CALL_CHAIN_ENV_VAR,
     JOB_ENV_VAR,
+    MAX_DEPTH_ENV_VAR,
     STATE_ENV_VAR,
     get_proc_start_time,
     has_live_group_members,
@@ -30,7 +32,7 @@ def _make_fake_codex(tmp_path: Path) -> Path:
     script = tmp_path / "fake_codex.py"
     script.write_text(
         f"""#!{sys.executable}
-import json, subprocess, sys, time
+import json, os, subprocess, sys, time
 
 args = sys.argv[1:]
 
@@ -107,13 +109,22 @@ elif "MODE=NONZERO_OVERSIZED_UNRECOVERABLE" in prompt:
     sys.exit(1)
 elif "MODE=RESULT_FIRST_OVERSIZED_MCP_TOOL" in prompt:
     emit({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": "REAL_CODEX_AFTER_RESULT_FIRST"}}}})
-    # Oversized result-first mcp_tool_call (> replay cap) whose result contains agent_message type!
+    # Oversized result-first mcp_tool_call (> replay cap) with >1000B trailing arguments after type!
     res_blob = json.dumps({{"type": "agent_message", "text": "FAKE_IN_RESULT"}}) + ("M" * 12000)
-    line = '{{"type":"item.completed","item":{{"id":"t1","result":' + json.dumps(res_blob) + ',"type":"mcp_tool_call"}}}}\\n'
+    args_blob = "A" * 1500
+    line = '{{"type":"item.completed","item":{{"id":"t1","result":' + json.dumps(res_blob) + ',"type":"mcp_tool_call","arguments":' + json.dumps(args_blob) + '}}}}\\n'
     sys.stdout.write(line)
     sys.stdout.flush()
     emit({{"type": "turn.completed", "usage": {{"input_tokens": 100, "output_tokens": 20}}}})
     sys.exit(0)
+elif "MODE=OVERSIZED_AGENT_QUOTING_MCP_TOOL" in prompt:
+    emit({{"type": "item.completed", "item": {{"id": "m0", "type": "agent_message", "text": "EARLY_PROGRESS"}}}})
+    body = json.dumps({{"type": "mcp_tool_call", "note": "quoted inside real agent answer"}}) + ("Q" * 12000)
+    emit({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": body}}}})
+    emit({{"type": "turn.completed", "usage": {{"input_tokens": 100, "output_tokens": 20}}}})
+    sys.exit(0)
+elif "MODE=ECHO_CALL_CHAIN" in prompt:
+    final = "CODEX_CHAIN=" + os.environ.get("CLI_AGENTS_MCP_CALL_CHAIN", "")
 elif is_review:
     final = "REVIEW_OK|ARGV:" + " ".join(args) + "|PROMPT:" + prompt
 elif is_resume:
@@ -1025,4 +1036,78 @@ async def test_round9_codex_result_first_tail_eio_nonzero_and_persisted_events_i
     assert fresh_res["state"] == "failed"
     assert "DECOY_FRESH_CODEX" not in fresh_res["final_text"]
     await fresh_mgr.shutdown()
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_round10_codex_recursion_guard_unrecoverable_and_oversized_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _make_fake_codex(tmp_path)
+    repo = tmp_path / "repo_r10"
+    repo.mkdir()
+    state = tmp_path / "state_r10"
+    mgr = CodexJobManager(state_dir=state, codex_bin=str(fake), cancel_grace_sec=0.3)
+
+    # 1. [R10 A] Codex recursion guard: propagates chain, blocks direct/indirect cycle & depth on start/review/resume, allows list_models
+    monkeypatch.setenv(CALL_CHAIN_ENV_VAR, "omp")
+    j_cc = await mgr.start(prompt="MODE=ECHO_CALL_CHAIN", cwd=str(repo))
+    cc_res = await mgr.wait(j_cc["job_id"])
+    assert cc_res["state"] == "done"
+    assert cc_res["final_text"] == "CODEX_CHAIN=omp,codex"
+
+    monkeypatch.setenv(CALL_CHAIN_ENV_VAR, "codex")
+    with pytest.raises(ValueError, match="Recursive CLI invocation blocked"):
+        await mgr.start(prompt="loop", cwd=str(repo))
+    with pytest.raises(ValueError, match="Recursive CLI invocation blocked"):
+        await mgr.review(cwd=str(repo), uncommitted=True)
+    with pytest.raises(ValueError, match="Recursive CLI invocation blocked"):
+        await mgr.resume(job_id=j_cc["job_id"], prompt="loop")
+    assert "valid_sandbox_modes" in mgr.list_models()
+
+    monkeypatch.setenv(CALL_CHAIN_ENV_VAR, "omp,pi")
+    monkeypatch.setenv(MAX_DEPTH_ENV_VAR, "2")
+    with pytest.raises(ValueError, match="Nested CLI call depth limit exceeded"):
+        await mgr.start(prompt="too deep", cwd=str(repo))
+    monkeypatch.delenv(CALL_CHAIN_ENV_VAR, raising=False)
+    monkeypatch.delenv(MAX_DEPTH_ENV_VAR, raising=False)
+
+    # 2. [R10 B.3 & B.1c] events_ident persisted immediately while running; cancel() reports "terminated"
+    j_live = await mgr.start(prompt="MODE=STALL", cwd=str(repo), idle_timeout_sec=60)
+    live_meta = None
+    for _ in range(50):
+        live_meta = json.loads((state / j_live["job_id"] / "meta.json").read_text())
+        if live_meta.get("events_ident") is not None:
+            break
+        await asyncio.sleep(0.02)
+    assert live_meta is not None and isinstance(live_meta.get("events_ident"), list)
+    c_live = await mgr.cancel(j_live["job_id"])
+    assert "terminated" in c_live and c_live["terminated"] is True
+
+    # 3. [R10 B.6 & B.5] Real oversized agent_message quoting {"type":"mcp_tool_call"} is NOT excluded ->
+    #    fails explicitly, sets answer_unrecoverable=True, and fresh manager disk wait() does NOT restore EARLY_PROGRESS!
+    monkeypatch.setattr(codex_manager_mod, "DEFAULT_STREAM_LIMIT", 2048)
+    monkeypatch.setattr(codex_manager_mod, "MAX_REPLAY_MATCH_LINE_BYTES", 8192)
+    j_q = await mgr.start(prompt="MODE=OVERSIZED_AGENT_QUOTING_MCP_TOOL", cwd=str(repo))
+    q_res = await mgr.wait(j_q["job_id"])
+    assert q_res["state"] == "failed"
+    assert q_res["final_text"] == ""
+    assert json.loads((state / j_q["job_id"] / "meta.json").read_text()).get("answer_unrecoverable") is True
+
+    fresh = CodexJobManager(state_dir=state, codex_bin=str(fake))
+    fresh_res = await fresh.wait(j_q["job_id"])
+    assert fresh_res["state"] == "failed"
+    assert fresh_res["final_text"] == ""
+    await fresh.shutdown()
+    monkeypatch.undo()
+
+    # 4. [R10 B.7] Replay completion immediately closes job.job_dir_fd when active_replays hits 0
+    j_cl = await mgr.start(prompt="close on codex replay done", cwd=str(repo))
+    await mgr.wait(j_cl["job_id"])
+    cl_job = mgr._jobs[j_cl["job_id"]]
+    cl_job.job_dir_fd = os.open(state / j_cl["job_id"], os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    await mgr._recover_events_async(j_cl["job_id"], job=cl_job)
+    assert cl_job.active_replays == 0
+    assert cl_job.job_dir_fd is None
+
     await mgr.shutdown()

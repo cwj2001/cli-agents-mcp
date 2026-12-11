@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from ..runtime import (
+    CALL_CHAIN_ENV_VAR,
     DEFAULT_IDLE_TIMEOUT_SEC,
     DEFAULT_STREAM_LIMIT,
     FINAL_TEXT_INLINE_LIMIT,
@@ -40,6 +41,7 @@ from ..runtime import (
     find_verified_group_pids,
     force_kill_pgid_sync,
     get_proc_start_time,
+    guard_and_extend_call_chain,
     has_linux_proc,
     has_live_group_members,
     is_same_process,
@@ -140,11 +142,10 @@ def _recover_text_from_omp_events_open_file(fobj: IO[bytes]) -> tuple[str, bool,
 
     def on_oversized_match(prefix: bytes) -> None:
         nonlocal skipped_msg_after_last, skipped_agent_end_after_last
-        kind = _classify_omp_oversized_prefix(prefix)
-        if kind == "message_end":
-            skipped_msg_after_last = True
-        elif kind == "agent_end":
+        if b'"agent_end"' in prefix:
             skipped_agent_end_after_last = True
+        elif b'"message_end"' in prefix:
+            skipped_msg_after_last = True
 
     def on_read_error(_exc: OSError) -> None:
         nonlocal read_error
@@ -155,6 +156,7 @@ def _recover_text_from_omp_events_open_file(fobj: IO[bytes]) -> tuple[str, bool,
         OMP_TEXT_NEEDLES,
         max_line_bytes=MAX_REPLAY_MATCH_LINE_BYTES,
         header_filter=_omp_replay_header_matches,
+        oversized_match_needles=(b'"agent_end"',) + OMP_ASSISTANT_ROLE_NEEDLES,
         on_oversized_match=on_oversized_match,
         on_read_error=on_read_error,
     ):
@@ -184,29 +186,33 @@ def _recover_text_from_omp_events_worker(
     cancelled: list[bool],
     pinned_dir_fd: int | None = None,
     expected_ident: tuple[int, int] | None = None,
-) -> tuple[str, bool, bool, bool]:
+) -> tuple[str, bool, bool, bool, tuple[int, int] | None]:
     """Open events.jsonl only once executing in the worker thread (zero FDs held while queued)."""
     if cancelled[0]:
-        return "", False, False, False
+        return "", False, False, False, None
     if pinned_dir_fd is not None:
         ev_fd = open_regular_read_fd(pinned_dir_fd, "events.jsonl")
     else:
         with open_job_dir_fd(state_root, job_id, "omp") as dir_fd:
             ev_fd = open_regular_read_fd(dir_fd, "events.jsonl") if dir_fd is not None else None
     if ev_fd is None:
-        return "", False, False, (expected_ident is not None)
-    if expected_ident is not None:
+        return "", False, False, (expected_ident is not None), None
+    read_ident: tuple[int, int] | None = None
+    try:
+        st = os.fstat(ev_fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(ev_fd)
+            return "", False, False, True, None
+        read_ident = (st.st_dev, st.st_ino)
+        if expected_ident is not None and read_ident != expected_ident:
+            os.close(ev_fd)
+            return "", False, False, True, None
+    except OSError:
         try:
-            st = os.fstat(ev_fd)
-            if (st.st_dev, st.st_ino) != expected_ident:
-                os.close(ev_fd)
-                return "", False, False, True
+            os.close(ev_fd)
         except OSError:
-            try:
-                os.close(ev_fd)
-            except OSError:
-                pass
-            return "", False, False, True
+            pass
+        return "", False, False, True, None
     try:
         fobj = os.fdopen(ev_fd, "rb")
     except BaseException:
@@ -215,7 +221,8 @@ def _recover_text_from_omp_events_worker(
         except OSError:
             pass
         raise
-    return _recover_text_from_omp_events_open_file(fobj)
+    text, skipped_msg, skipped_ae, read_err = _recover_text_from_omp_events_open_file(fobj)
+    return text, skipped_msg, skipped_ae, read_err, read_ident
 
 
 async def _recover_text_from_omp_events_async(
@@ -224,7 +231,7 @@ async def _recover_text_from_omp_events_async(
     *,
     pinned_dir_fd: int | None = None,
     expected_ident: tuple[int, int] | None = None,
-) -> tuple[str, bool, bool, bool]:
+) -> tuple[str, bool, bool, bool, tuple[int, int] | None]:
     cancelled = [False]
     try:
         return await asyncio.to_thread(
@@ -276,6 +283,7 @@ class OmpJob:
     final_text_ident: tuple[int, int] | None = None
     events_ident: tuple[int, int] | None = None
     spool_complete: bool = True
+    answer_unrecoverable: bool = False
     active_replays: int = 0
     job_dir_fd: int | None = field(default=None, repr=False)
     telemetry: OmpTelemetry = field(default_factory=OmpTelemetry)
@@ -350,6 +358,7 @@ class OmpJob:
             "telemetry": snap,
             "events_path": str(self.events_path),
             "events_ident": list(self.events_ident) if self.events_ident is not None else None,
+            "answer_unrecoverable": self.answer_unrecoverable,
             "final_text_path": str(self.final_text_path),
         }
 
@@ -435,7 +444,7 @@ class OmpJobManager:
         pinned_dir_fd: int | None = None,
         expected_ident: tuple[int, int] | None = None,
         allow_during_shutdown: bool = False,
-    ) -> tuple[str, bool, bool, bool]:
+    ) -> tuple[str, bool, bool, bool, tuple[int, int] | None]:
         if self._shutting_down and not allow_during_shutdown:
             raise RuntimeError("OmpJobManager is shutting down; refusing new replay.")
         tracked_job = job
@@ -458,13 +467,22 @@ class OmpJobManager:
             if done_marked[0]:
                 return
             done_marked[0] = True
-            if tracked_job is not None:
-                tracked_job.active_replays = max(0, tracked_job.active_replays - 1)
             if not thread_done.done():
                 thread_done.set_result(None)
             self._active_replay_threads.discard(thread_done)
+            if tracked_job is not None:
+                tracked_job.active_replays = max(0, tracked_job.active_replays - 1)
+                if (
+                    tracked_job.active_replays == 0
+                    and tracked_job.state in TERMINAL_STATES
+                    and tracked_job.persisted_terminal
+                    and tracked_job.terminated
+                    and (not tracked_job.telemetry.final_text or tracked_job.final_text_saved)
+                ):
+                    tracked_job.close_dir_fd()
+                    self._evict_old_terminal_jobs()
 
-        def _run_worker() -> tuple[str, bool, bool, bool]:
+        def _run_worker() -> tuple[str, bool, bool, bool, tuple[int, int] | None]:
             started[0] = True
             try:
                 return _recover_text_from_omp_events_worker(
@@ -484,11 +502,13 @@ class OmpJobManager:
                             tracked_job.active_replays = max(0, tracked_job.active_replays - 1)
                     self._active_replay_threads.discard(thread_done)
 
-        task: asyncio.Task[tuple[str, bool, bool, bool]] = asyncio.create_task(
-            asyncio.to_thread(_run_worker)
+        task: asyncio.Task[tuple[str, bool, bool, bool, tuple[int, int] | None]] = (
+            asyncio.create_task(asyncio.to_thread(_run_worker))
         )
 
-        def _on_task_done(t: asyncio.Task[tuple[str, bool, bool, bool]]) -> None:
+        def _on_task_done(
+            t: asyncio.Task[tuple[str, bool, bool, bool, tuple[int, int] | None]],
+        ) -> None:
             if not t.cancelled():
                 t.exception()
             if not started[0]:
@@ -652,13 +672,21 @@ class OmpJobManager:
             fallback_paths=(Path.home() / ".local" / "bin" / "omp",),
         )
 
-    def _child_env(self, omp_bin: str, *, job_id: str | None = None) -> dict[str, str]:
-        extra: dict[str, str] | None = None
+    def _child_env(
+        self,
+        omp_bin: str,
+        *,
+        job_id: str | None = None,
+        call_chain: str | None = None,
+    ) -> dict[str, str]:
+        extra: dict[str, str] = {}
         if job_id:
-            extra = {JOB_ENV_VAR: job_id}
+            extra[JOB_ENV_VAR] = job_id
             if self._state_id:
                 extra[STATE_ENV_VAR] = self._state_id
-        return build_child_env(binary_bin_dirs(omp_bin), extra_env=extra)
+        if call_chain:
+            extra[CALL_CHAIN_ENV_VAR] = call_chain
+        return build_child_env(binary_bin_dirs(omp_bin), extra_env=extra or None)
 
     def _evict_old_terminal_jobs(self) -> None:
         terminal = [
@@ -981,6 +1009,7 @@ class OmpJobManager:
         """Spawn a non-blocking omp job and return its handle immediately."""
         if self._shutting_down:
             raise RuntimeError("OmpJobManager is shutting down; refusing new jobs.")
+        next_call_chain = guard_and_extend_call_chain("omp")
         if not prompt or not prompt.strip():
             raise ValueError("prompt must be non-empty.")
         cwd_path = self._validate_common(
@@ -1059,6 +1088,7 @@ class OmpJobManager:
             profile=profile,
             add_dirs=norm_add_dirs,
             idle_timeout_sec=idle_timeout_sec,
+            call_chain=next_call_chain,
         )
 
     async def resume(
@@ -1075,6 +1105,7 @@ class OmpJobManager:
         """Continue or recover a prior omp session via non-interactive `--resume`."""
         if self._shutting_down:
             raise RuntimeError("OmpJobManager is shutting down; refusing resume.")
+        next_call_chain = guard_and_extend_call_chain("omp")
         if mode not in ("continue", "restore"):
             raise ValueError("mode must be 'continue' or 'restore'.")
         if mode == "continue" and (not prompt or not prompt.strip()):
@@ -1194,6 +1225,7 @@ class OmpJobManager:
             add_dirs=eff_add_dirs,
             idle_timeout_sec=eff_idle,
             parent_job_id=job_id,
+            call_chain=next_call_chain,
         )
 
     async def _launch_job(
@@ -1220,6 +1252,7 @@ class OmpJobManager:
         add_dirs: list[str] | None,
         idle_timeout_sec: int,
         parent_job_id: str | None = None,
+        call_chain: str | None = None,
     ) -> dict[str, Any]:
         self._inflight_launches += 1
         self._launches_drained.clear()
@@ -1239,7 +1272,7 @@ class OmpJobManager:
                     stdin=asyncio.subprocess.PIPE if prompt is not None else asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
-                    env=self._child_env(omp_bin, job_id=job_id),
+                    env=self._child_env(omp_bin, job_id=job_id, call_chain=call_chain),
                     start_new_session=True,
                     pass_fds=pass_fds,
                     limit=DEFAULT_STREAM_LIMIT,
@@ -1510,6 +1543,17 @@ class OmpJobManager:
                     raw_f = open_artifact_append(dir_fd, "events.jsonl") if dir_fd is not None else None
             if raw_f is None:
                 job.spool_complete = False
+            else:
+                try:
+                    st = os.fstat(raw_f.fileno())
+                    if stat.S_ISREG(st.st_mode):
+                        job.events_ident = (st.st_dev, st.st_ino)
+                        try:
+                            job.persist(force=True)
+                        except OSError:
+                            pass
+                except (OSError, ValueError):
+                    pass
             try:
                 async for line in iter_stream_lines(
                     proc.stdout,
@@ -1655,7 +1699,7 @@ class OmpJobManager:
                 )
                 if need_replay:
                     if job.events_ident is not None:
-                        recovered, skipped_msg, skipped_agent_end, replay_read_err = (
+                        recovered, skipped_msg, skipped_agent_end, replay_read_err, _ = (
                             await self._recover_events_async(
                                 job.job_id,
                                 job=job,
@@ -1686,6 +1730,9 @@ class OmpJobManager:
                         job.telemetry.final_text = ""
                     elif recovered and not replay_read_err:
                         job.telemetry.final_text = recovered
+
+            if unrecovered_oversized:
+                job.answer_unrecoverable = True
 
             if job.telemetry.final_text and not unrecovered_oversized:
                 job.telemetry.final_text = sanitize_utf8_text(job.telemetry.final_text)
@@ -1998,7 +2045,7 @@ class OmpJobManager:
                 final_text = read_artifact_text(dir_fd, "final.txt")
                 if final_text:
                     source_path = verify_artifact_path_matches_fd(dir_fd, "final.txt", job_dir / "final.txt")
-        if not final_text:
+        if not final_text and not meta.get("answer_unrecoverable"):
             raw_ev_ident = meta.get("events_ident")
             expected_ev_ident: tuple[int, int] | None = (
                 (int(raw_ev_ident[0]), int(raw_ev_ident[1]))
@@ -2008,7 +2055,7 @@ class OmpJobManager:
                 and isinstance(raw_ev_ident[1], int)
                 else None
             )
-            recovered, skipped_msg, skipped_agent_end, replay_read_err = (
+            recovered, skipped_msg, skipped_agent_end, replay_read_err, read_ident = (
                 await self._recover_events_async(job_id, expected_ident=expected_ev_ident)
             )
             if replay_read_err or skipped_msg or (skipped_agent_end and not recovered):
@@ -2023,11 +2070,7 @@ class OmpJobManager:
                 source_path = None
             elif recovered:
                 final_text = recovered
-                with open_job_dir_fd(self._root_ref(), job_id, "omp") as dir_fd:
-                    if dir_fd is not None:
-                        source_path = verify_artifact_path_matches_fd(
-                            dir_fd, "events.jsonl", job_dir / "events.jsonl"
-                        )
+                source_path = verify_path_matches_ident(read_ident, job_dir / "events.jsonl")
         return self._format_terminal_result(meta, final_text, source_path)
 
     def status(self, job_id: str | None = None) -> dict[str, Any]:
@@ -2329,6 +2372,7 @@ class OmpJobManager:
             "job_id": job.job_id,
             "session_id": job.session_id,
             "state": job.state,
+            "terminated": job.terminated,
             "elapsed_sec": round(max(0.0, (job.finished_at or time.time()) - job.started_at), 1),
         }
 

@@ -18,12 +18,15 @@ import pytest
 from cli_agents_mcp.omp import manager as omp_manager_mod
 from cli_agents_mcp.omp.manager import OmpJobManager
 from cli_agents_mcp.runtime import (
+    CALL_CHAIN_ENV_VAR,
     JOB_ENV_VAR,
+    MAX_DEPTH_ENV_VAR,
     STATE_ENV_VAR,
     binary_bin_dirs,
     build_child_env,
     create_private_subdir_at,
     get_proc_start_time,
+    guard_and_extend_call_chain,
     has_live_group_members,
     open_state_root_fd,
     resolve_binary,
@@ -264,6 +267,30 @@ elif "MODE=NONZERO_OVERSIZED_UNRECOVERABLE" in prompt:
         "message": {{"role": "assistant", "content": [{{"type": "text", "text": "OMP_NZ_TOO_BIG:" + ("U" * 10000)}}]}},
     }})
     sys.exit(2)
+elif "MODE=CONTENT_FIRST_EXCEEDS_REPLAY" in prompt:
+    emit({{
+        "type": "message_end",
+        "message": {{"role": "assistant", "content": [{{"type": "text", "text": "EARLY_PROGRESS"}}]}},
+    }})
+    payload = "CF_TOO_BIG_" + ("C" * 10000)
+    line = '{{"type":"message_end","message":{{"content":[{{"type":"text","text":"' + payload + '"}}],"role":"assistant"}}}}\\n'
+    sys.stdout.write(line)
+    sys.stdout.flush()
+    emit({{"type": "turn_end"}})
+    sys.exit(0)
+elif "MODE=CONTENT_FIRST_TOOLRESULT_EXCEEDS_REPLAY" in prompt:
+    emit({{
+        "type": "message_end",
+        "message": {{"role": "assistant", "content": [{{"type": "text", "text": "KEEP_VALID_ANSWER"}}]}},
+    }})
+    payload = "TOOL_BIG_" + ("T" * 10000)
+    line = '{{"type":"message_end","message":{{"content":[{{"type":"text","text":"' + payload + '"}}],"role":"toolResult"}}}}\\n'
+    sys.stdout.write(line)
+    sys.stdout.flush()
+    emit({{"type": "turn_end"}})
+    sys.exit(0)
+elif "MODE=ECHO_CALL_CHAIN" in prompt:
+    final = "CALL_CHAIN=" + os.environ.get("CLI_AGENTS_MCP_CALL_CHAIN", "")
 elif "MODE=COST_LIMIT" in prompt:
     sys.exit(3)
 elif "MODE=FAIL" in prompt:
@@ -1321,7 +1348,7 @@ async def test_round5_consolidation_lifecycle_replay_watchdog_and_pinning(
     res_cancelled = omp_manager_mod._recover_text_from_omp_events_worker(
         mgr._root_ref(), j_surr["job_id"], [True]
     )
-    assert res_cancelled == ("", False, False, False)
+    assert res_cancelled == ("", False, False, False, None)
     assert opened_in_worker is False
     monkeypatch.undo()
 
@@ -2212,12 +2239,20 @@ async def test_round9_omp_direct_child_events_ident_eio_nonzero_and_fd_isolation
     assert killpg_calls == []  # Signalled cleanly via pidfd_send_signal using ppid+start_ticks!
     monkeypatch.undo()
 
-    # 2. [R9 #1b] When pidfd raises ENOSYS, owned child cancel uses safe unreaped killpg and NEVER calls racy os.kill
+    # 2. [R9 #1b / R10 B.1] When pidfd raises ENOSYS, owned child cancel uses proc.terminate()/kill()
+    #    (NEVER calls raw os.killpg or scans /proc for helper PIDs!)
+    killpg_nosys: list[int] = []
+    os_kill_targets: list[int] = []
     real_os_kill = os.kill
 
-    def forbid_os_kill(pid: int, sig: int) -> None:
+    def spy_killpg_nosys(pgid: int, sig: int) -> None:
         if sig != 0:
-            raise AssertionError(f"racy os.kill({pid}, {sig}) must not be called")
+            killpg_nosys.append(sig)
+        return real_killpg(pgid, sig)
+
+    def spy_os_kill(pid: int, sig: int) -> None:
+        if sig != 0:
+            os_kill_targets.append(pid)
         return real_os_kill(pid, sig)
 
     def fail_enosys(*args, **kwargs):
@@ -2226,9 +2261,13 @@ async def test_round9_omp_direct_child_events_ident_eio_nonzero_and_fd_isolation
     j_nosys = await mgr.start(prompt="MODE=IGNORE_SIGTERM", cwd=str(tmp_path), idle_timeout_sec=60)
     await asyncio.sleep(0.05)
     monkeypatch.setattr(os, "pidfd_open", fail_enosys)
-    monkeypatch.setattr(os, "kill", forbid_os_kill)
+    monkeypatch.setattr(os, "killpg", spy_killpg_nosys)
+    monkeypatch.setattr(os, "kill", spy_os_kill)
     c_nosys = await asyncio.wait_for(mgr.cancel(j_nosys["job_id"]), timeout=3.0)
     assert c_nosys["state"] == "cancelled"
+    assert c_nosys["terminated"] is True
+    assert killpg_nosys == []
+    assert all(p == j_nosys["pid"] for p in os_kill_targets)
     assert not has_live_group_members(j_nosys["pid"])
     monkeypatch.undo()
 
@@ -2329,4 +2368,141 @@ async def test_round9_omp_direct_child_events_ident_eio_nonzero_and_fd_isolation
     assert fresh_res["state"] == "failed"
     assert "DECOY_FRESH_OMP" not in fresh_res["final_text"]
     await fresh_mgr.shutdown()
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_round10_recursion_guard_and_omp_micro_fixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. [R10 A] Hard recursion guard unit checks (direct cycle, indirect cycle, depth limit, custom/invalid depth)
+    assert guard_and_extend_call_chain("omp", {}) == "omp"
+    assert guard_and_extend_call_chain("codex", {CALL_CHAIN_ENV_VAR: "omp"}) == "omp,codex"
+    assert guard_and_extend_call_chain("omp", {CALL_CHAIN_ENV_VAR: " Codex ", MAX_DEPTH_ENV_VAR: "bogus"}) == "codex,omp"
+    assert guard_and_extend_call_chain("omp", {CALL_CHAIN_ENV_VAR: "codex", MAX_DEPTH_ENV_VAR: "-3"}) == "codex,omp"
+    with pytest.raises(ValueError, match="Recursive CLI invocation blocked"):
+        guard_and_extend_call_chain("omp", {CALL_CHAIN_ENV_VAR: "omp"})
+    with pytest.raises(ValueError, match="Recursive CLI invocation blocked"):
+        guard_and_extend_call_chain("omp", {CALL_CHAIN_ENV_VAR: "omp,codex", MAX_DEPTH_ENV_VAR: "5"})
+    with pytest.raises(ValueError, match="Nested CLI call depth limit exceeded"):
+        guard_and_extend_call_chain("pi", {CALL_CHAIN_ENV_VAR: "omp,codex"})
+    with pytest.raises(ValueError, match="Nested CLI call depth limit exceeded"):
+        guard_and_extend_call_chain("codex", {CALL_CHAIN_ENV_VAR: "omp", MAX_DEPTH_ENV_VAR: "1"})
+    with pytest.raises(ValueError, match="Nested CLI call depth limit exceeded"):
+        guard_and_extend_call_chain("omp", {MAX_DEPTH_ENV_VAR: "0"})
+
+    fake = _make_fake_omp(tmp_path)
+    state = tmp_path / "r10_omp_state"
+    mgr = OmpJobManager(
+        state_dir=state,
+        omp_bin=str(fake),
+        watchdog_interval_sec=0.1,
+        cancel_grace_sec=0.25,
+        reader_eof_grace_sec=0.2,
+    )
+
+    # End-to-end OMP call-chain propagation, blocking on start()/resume(), and non-blocking list_models()
+    monkeypatch.setenv(CALL_CHAIN_ENV_VAR, "codex")
+    j_cc = await mgr.start(prompt="MODE=ECHO_CALL_CHAIN", cwd=str(tmp_path))
+    cc_res = await mgr.wait(j_cc["job_id"])
+    assert cc_res["state"] == "done"
+    assert cc_res["final_text"] == "CALL_CHAIN=codex,omp"
+
+    monkeypatch.setenv(CALL_CHAIN_ENV_VAR, "omp")
+    with pytest.raises(ValueError, match="Recursive CLI invocation blocked"):
+        await mgr.start(prompt="loop", cwd=str(tmp_path))
+    with pytest.raises(ValueError, match="Recursive CLI invocation blocked"):
+        await mgr.resume(job_id=j_cc["job_id"], prompt="loop")
+    # list_models() is read-only metadata discovery -> NOT blocked
+    models_res = await mgr.list_models()
+    assert models_res["total_matched"] >= 1
+    monkeypatch.delenv(CALL_CHAIN_ENV_VAR, raising=False)
+
+    # 2. [R10 B.1] _open_verified_single_pidfd refuses ppid-only match when leader_start_time is None
+    env_stripped = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        start_new_session=True,
+    )
+    try:
+        from cli_agents_mcp.runtime import _open_verified_single_pidfd
+
+        pfd, ok = _open_verified_single_pidfd(
+            env_stripped.pid, leader_start_time=None, job_id="omp-missing0000", allow_direct_child=True
+        )
+        assert pfd is None and ok is True
+        assert env_stripped.poll() is None
+    finally:
+        env_stripped.kill()
+        env_stripped.wait()
+
+    # 3. [R10 B.3] events_ident is captured & persisted in meta.json immediately while job is still running
+    j_live = await mgr.start(prompt="MODE=STALL", cwd=str(tmp_path), idle_timeout_sec=60)
+    live_meta = None
+    for _ in range(50):
+        live_meta = json.loads((state / j_live["job_id"] / "meta.json").read_text())
+        if live_meta.get("events_ident") is not None:
+            break
+        await asyncio.sleep(0.02)
+    assert live_meta is not None and isinstance(live_meta.get("events_ident"), list)
+    c_live = await mgr.cancel(j_live["job_id"])
+    assert "terminated" in c_live and c_live["terminated"] is True
+
+    # 4. [R10 B.2 & B.5] OMP content-first message_end > replay cap sets skipped_msg=True + answer_unrecoverable=True,
+    #    while content-first toolResult > replay cap does NOT falsely fail!
+    monkeypatch.setattr(omp_manager_mod, "DEFAULT_STREAM_LIMIT", 2048)
+    monkeypatch.setattr(omp_manager_mod, "MAX_REPLAY_MATCH_LINE_BYTES", 8192)
+    j_cf_big = await mgr.start(prompt="MODE=CONTENT_FIRST_EXCEEDS_REPLAY", cwd=str(tmp_path))
+    cf_big_res = await mgr.wait(j_cf_big["job_id"])
+    assert cf_big_res["state"] == "failed"
+    assert cf_big_res["final_text"] == ""
+    cf_meta = json.loads((state / j_cf_big["job_id"] / "meta.json").read_text())
+    assert cf_meta.get("answer_unrecoverable") is True
+
+    # Fresh manager disk wait() respects answer_unrecoverable=True and NEVER restores EARLY_PROGRESS!
+    fresh = OmpJobManager(state_dir=state, omp_bin=str(fake))
+    fresh_unrec = await fresh.wait(j_cf_big["job_id"])
+    assert fresh_unrec["state"] == "failed"
+    assert fresh_unrec["final_text"] == ""
+    await fresh.shutdown()
+
+    j_cf_tr = await mgr.start(prompt="MODE=CONTENT_FIRST_TOOLRESULT_EXCEEDS_REPLAY", cwd=str(tmp_path))
+    cf_tr_res = await mgr.wait(j_cf_tr["job_id"])
+    assert cf_tr_res["state"] == "done"
+    assert cf_tr_res["final_text"] == "KEEP_VALID_ANSWER"
+    monkeypatch.undo()
+
+    # 5. [R10 B.4] Disk wait() verifies events.jsonl against worker's read_ident (swap after open -> inline full text!)
+    monkeypatch.setattr(omp_manager_mod, "FINAL_TEXT_INLINE_LIMIT", 64)
+    j_long = await mgr.start(prompt="MODE=LONG_TEXT", cwd=str(tmp_path))
+    await mgr.wait(j_long["job_id"])
+    (state / j_long["job_id"] / "final.txt").unlink()
+    orig_of = omp_manager_mod._recover_text_from_omp_events_open_file
+
+    def rotate_during_disk_replay(fobj):
+        ev_p = state / j_long["job_id"] / "events.jsonl"
+        if ev_p.exists():
+            ev_p.rename(ev_p.with_name("events.jsonl.moved"))
+            ev_p.write_text("", encoding="utf-8")
+        return orig_of(fobj)
+
+    fresh2 = OmpJobManager(state_dir=state, omp_bin=str(fake))
+    monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", rotate_during_disk_replay)
+    disk_rot_res = await fresh2.wait(j_long["job_id"])
+    assert disk_rot_res["final_text"].startswith("LONG_BODY_")
+    assert len(disk_rot_res["final_text"]) == len("LONG_BODY_") + 240
+    assert "final_text_truncated" not in disk_rot_res
+    assert "final_text_path" not in disk_rot_res
+    await fresh2.shutdown()
+    monkeypatch.undo()
+
+    # 6. [R10 B.7] Completing a job's replay immediately closes job.job_dir_fd when active_replays hits 0
+    j_close = await mgr.start(prompt="close on replay done", cwd=str(tmp_path))
+    await mgr.wait(j_close["job_id"])
+    close_job = mgr._jobs[j_close["job_id"]]
+    close_job.job_dir_fd = os.open(state / j_close["job_id"], os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    await mgr._recover_events_async(j_close["job_id"], job=close_job)
+    assert close_job.active_replays == 0
+    assert close_job.job_dir_fd is None  # Closed immediately by _mark_thread_done!
+
     await mgr.shutdown()
