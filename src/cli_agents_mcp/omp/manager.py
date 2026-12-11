@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import stat
 import time
 import uuid
 from collections import deque
@@ -69,13 +70,30 @@ VALID_THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "ma
 READ_ONLY_TOOLS = "read,grep,glob"
 DEFAULT_RESTORE_PROMPT = "Continue from where the previous turn was interrupted."
 OMP_TEXT_NEEDLES = (b'"agent_end"', b'"message_end"')
-OMP_EXCLUDE_HEADER_NEEDLES = (
-    b'"role":"toolResult"',
-    b'"role": "toolResult"',
-    b'"role":"user"',
-    b'"role": "user"',
-)
 ACTIVE_OR_ORPHAN_STATES = ("running", "orphaned", "orphaned_unverified")
+
+
+def _omp_message_end_role(header: bytes) -> str | None:
+    """Extract top-level message role appearing before nested content/arguments payloads."""
+    cut = len(header)
+    for stop in (b'"content"', b'"arguments"'):
+        idx = header.find(stop)
+        if idx != -1 and idx < cut:
+            cut = idx
+    scope = header[:cut]
+    best_pos = len(scope)
+    best_role: str | None = None
+    for role, needles in (
+        ("assistant", (b'"role":"assistant"', b'"role": "assistant"')),
+        ("toolResult", (b'"role":"toolResult"', b'"role": "toolResult"')),
+        ("user", (b'"role":"user"', b'"role": "user"')),
+    ):
+        for needle in needles:
+            pos = scope.find(needle)
+            if pos != -1 and pos < best_pos:
+                best_pos = pos
+                best_role = role
+    return best_role
 
 
 def _classify_omp_oversized_prefix(prefix: bytes) -> str | None:
@@ -83,9 +101,7 @@ def _classify_omp_oversized_prefix(prefix: bytes) -> str | None:
     if b'"agent_end"' in prefix:
         return "agent_end"
     if b'"message_end"' in prefix:
-        if any(ex in prefix for ex in OMP_EXCLUDE_HEADER_NEEDLES):
-            return None
-        if b'"role":"assistant"' in prefix or b'"role": "assistant"' in prefix:
+        if _omp_message_end_role(prefix) == "assistant":
             return "message_end"
     return None
 
@@ -95,7 +111,7 @@ def _omp_replay_header_matches(header: bytes) -> bool:
     if b'"agent_end"' in header:
         return True
     if b'"message_end"' in header:
-        return not any(ex in header for ex in OMP_EXCLUDE_HEADER_NEEDLES)
+        return _omp_message_end_role(header) not in ("toolResult", "user")
     return False
 
 
@@ -345,7 +361,8 @@ class OmpJobManager:
         self._inflight_launches = 0
         self._launches_drained = asyncio.Event()
         self._launches_drained.set()
-        self._replay_tasks: set[asyncio.Task[Any]] = set()
+        self._active_replay_threads: set[asyncio.Future[None]] = set()
+        self._model_tasks: set[asyncio.Task[Any]] = set()
 
     def _close_state_root_fd(self) -> None:
         if self._state_root_fd is not None:
@@ -377,18 +394,43 @@ class OmpJobManager:
     ) -> tuple[str, bool, bool]:
         if self._shutting_down and not allow_during_shutdown:
             raise RuntimeError("OmpJobManager is shutting down; refusing new replay.")
+        loop = asyncio.get_running_loop()
         cancelled = [False]
+        started = [False]
+        thread_done: asyncio.Future[None] = loop.create_future()
+        self._active_replay_threads.add(thread_done)
+
+        def _mark_thread_done() -> None:
+            if not thread_done.done():
+                thread_done.set_result(None)
+            self._active_replay_threads.discard(thread_done)
+
+        def _run_worker() -> tuple[str, bool, bool]:
+            started[0] = True
+            try:
+                return _recover_text_from_omp_events_worker(
+                    self._root_ref(),
+                    job_id,
+                    cancelled,
+                    pinned_dir_fd,
+                )
+            finally:
+                try:
+                    loop.call_soon_threadsafe(_mark_thread_done)
+                except RuntimeError:
+                    self._active_replay_threads.discard(thread_done)
+
         task: asyncio.Task[tuple[str, bool, bool]] = asyncio.create_task(
-            asyncio.to_thread(
-                _recover_text_from_omp_events_worker,
-                self._root_ref(),
-                job_id,
-                cancelled,
-                pinned_dir_fd,
-            )
+            asyncio.to_thread(_run_worker)
         )
-        self._replay_tasks.add(task)
-        task.add_done_callback(self._replay_tasks.discard)
+
+        def _on_task_done(t: asyncio.Task[tuple[str, bool, bool]]) -> None:
+            if not t.cancelled():
+                t.exception()
+            if not started[0]:
+                _mark_thread_done()
+
+        task.add_done_callback(_on_task_done)
         try:
             return await asyncio.shield(task)
         except BaseException:
@@ -425,6 +467,7 @@ class OmpJobManager:
             job.persisted_terminal
             and job.terminated
             and (not job.telemetry.final_text or job.final_text_saved)
+            and not self._active_replay_threads
         ):
             job.close_dir_fd()
             self._evict_old_terminal_jobs()
@@ -619,6 +662,14 @@ class OmpJobManager:
             )
             return rc, bytes(out_buf), bytes(err_buf)
         finally:
+            if proc is not None and (
+                proc.returncode is None
+                or out_task is None
+                or err_task is None
+                or not out_task.done()
+                or not err_task.done()
+            ):
+                close_subprocess_read_pipes(proc)
             for t in (out_task, err_task):
                 if t is not None and not t.done():
                     t.cancel()
@@ -630,12 +681,27 @@ class OmpJobManager:
             if proc is not None:
                 if proc.returncode is None:
                     try:
-                        await asyncio.shield(terminate_pgid(proc.pid, proc=proc, grace_sec=1.0))
+                        await asyncio.shield(
+                            terminate_pgid(
+                                proc.pid,
+                                proc=proc,
+                                leader_start_time=leader_start,
+                                job_id=cli_job_id,
+                                state_id=self._state_id,
+                                grace_sec=1.0,
+                            )
+                        )
                     except BaseException:
                         pass
                     finally:
                         if proc.returncode is None:
-                            force_kill_pgid_sync(proc.pid)
+                            force_kill_pgid_sync(
+                                proc.pid,
+                                proc=proc,
+                                leader_start_time=leader_start,
+                                job_id=cli_job_id,
+                                state_id=self._state_id,
+                            )
                 else:
                     try:
                         if leader_start is not None:
@@ -669,6 +735,8 @@ class OmpJobManager:
         limit: int = 30,
     ) -> dict[str, Any]:
         """Return compact available omp models, supported thinking levels, and configured roles."""
+        if self._shutting_down:
+            raise RuntimeError("OmpJobManager is shutting down; refusing list_models.")
         omp_bin = self._omp_bin()
         env = self._child_env(omp_bin)
 
@@ -676,6 +744,9 @@ class OmpJobManager:
         c_task = asyncio.create_task(
             self._run_short_cli([omp_bin, "config", "list", "--scope", "global", "--json"], env)
         )
+        for t in (m_task, c_task):
+            self._model_tasks.add(t)
+            t.add_done_callback(self._model_tasks.discard)
         try:
             (m_rc, m_out, m_err), (c_rc, c_out, _) = await asyncio.gather(m_task, c_task)
         except BaseException:
@@ -1088,6 +1159,7 @@ class OmpJobManager:
         self._inflight_launches += 1
         self._launches_drained.clear()
         proc: asyncio.subprocess.Process | None = None
+        proc_start_time: int | None = None
         job: OmpJob | None = None
         try:
             if self._shutting_down:
@@ -1114,6 +1186,7 @@ class OmpJobManager:
                     except OSError:
                         pass
                     session_fd = None
+            proc_start_time = get_proc_start_time(proc.pid)
             if self._shutting_down:
                 raise RuntimeError("OmpJobManager is shutting down; terminating newly spawned job.")
             now = time.time()
@@ -1138,7 +1211,7 @@ class OmpJobManager:
                 add_dirs=add_dirs,
                 idle_timeout_sec=idle_timeout_sec,
                 pid=proc.pid,
-                proc_start_time=get_proc_start_time(proc.pid),
+                proc_start_time=proc_start_time,
                 started_at=now,
                 last_activity_at=now,
                 last_activity_mono=now_mono,
@@ -1153,9 +1226,18 @@ class OmpJobManager:
             def _on_supervisor_done(_t: asyncio.Task[None], j: OmpJob = job) -> None:
                 if j.done_event.is_set():
                     return
-                if j.proc is not None and (j.proc.returncode is None or has_live_group_members(j.proc.pid)):
-                    force_kill_pgid_sync(j.proc.pid)
-                j.terminated = not has_live_group_members(j.pid or 0)
+                if j.proc is not None:
+                    force_kill_pgid_sync(
+                        j.proc.pid,
+                        proc=j.proc,
+                        leader_start_time=j.proc_start_time,
+                        job_id=j.job_id,
+                        state_id=self._state_id,
+                    )
+                if j.proc_start_time is not None and has_linux_proc():
+                    j.terminated = not bool(find_live_group_pids(j.pid or 0, j.proc_start_time))
+                else:
+                    j.terminated = not has_live_group_members(j.pid or 0)
                 if j.state == "running":
                     j.state = "failed"
                     j.error = "Supervisor cancelled before starting."
@@ -1180,12 +1262,26 @@ class OmpJobManager:
             # Terminate child FIRST before releasing cross-process reservation!
             if proc is not None:
                 try:
-                    await asyncio.shield(terminate_pgid(proc.pid, proc=proc, grace_sec=1.0))
+                    await asyncio.shield(
+                        terminate_pgid(
+                            proc.pid,
+                            proc=proc,
+                            leader_start_time=proc_start_time,
+                            job_id=job_id,
+                            state_id=self._state_id,
+                            grace_sec=1.0,
+                        )
+                    )
                 except BaseException:
                     pass
                 finally:
-                    if proc.returncode is None or has_live_group_members(proc.pid):
-                        force_kill_pgid_sync(proc.pid)
+                    force_kill_pgid_sync(
+                        proc.pid,
+                        proc=proc,
+                        leader_start_time=proc_start_time,
+                        job_id=job_id,
+                        state_id=self._state_id,
+                    )
             else:
                 try:
                     await asyncio.shield(
@@ -1231,7 +1327,14 @@ class OmpJobManager:
             pgid = job.pid or 0
             if job.proc is not None and job.proc.returncode is None:
                 job.terminate_task = asyncio.create_task(
-                    terminate_pgid(pgid, proc=job.proc, grace_sec=self.cancel_grace_sec)
+                    terminate_pgid(
+                        pgid,
+                        proc=job.proc,
+                        leader_start_time=job.proc_start_time,
+                        job_id=job.job_id,
+                        state_id=self._state_id,
+                        grace_sec=self.cancel_grace_sec,
+                    )
                 )
             else:
                 async def _verified_cleanup() -> None:
@@ -1382,6 +1485,12 @@ class OmpJobManager:
                         enqueue_progress(milestone)
             finally:
                 if raw_f is not None:
+                    try:
+                        st = os.fstat(raw_f.fileno())
+                        if stat.S_ISREG(st.st_mode):
+                            job.events_ident = (st.st_dev, st.st_ino)
+                    except (OSError, ValueError):
+                        pass
                     raw_f.close()
 
         async def read_stderr() -> None:
@@ -1458,8 +1567,6 @@ class OmpJobManager:
 
             job.finished_at = time.time()
             job.terminated = group_gone
-            if job.job_dir_fd is not None:
-                job.events_ident = stat_regular_ident_at(job.job_dir_fd, "events.jsonl")
 
             # Never accept a partial-spool replay as "done" after oversized assistant loss.
             # If live final_text was already captured from assistant message_end and ONLY
@@ -1548,13 +1655,25 @@ class OmpJobManager:
             if proc.returncode is None:
                 try:
                     await asyncio.shield(
-                        terminate_pgid(pgid, proc=proc, grace_sec=min(1.0, self.cancel_grace_sec))
+                        terminate_pgid(
+                            pgid,
+                            proc=proc,
+                            leader_start_time=job.proc_start_time,
+                            job_id=job.job_id,
+                            state_id=self._state_id,
+                            grace_sec=min(1.0, self.cancel_grace_sec),
+                        )
                     )
                 except BaseException:
                     pass
                 finally:
-                    if proc.returncode is None or has_live_group_members(pgid):
-                        force_kill_pgid_sync(pgid)
+                    force_kill_pgid_sync(
+                        pgid,
+                        proc=proc,
+                        leader_start_time=job.proc_start_time,
+                        job_id=job.job_id,
+                        state_id=self._state_id,
+                    )
             elif not job.terminated:
                 try:
                     await asyncio.shield(
@@ -1587,7 +1706,7 @@ class OmpJobManager:
                 job.persisted_terminal
                 and job.terminated
                 and (not job.telemetry.final_text or job.final_text_saved)
-                and not self._replay_tasks
+                and not self._active_replay_threads
             ):
                 job.close_dir_fd()
             self._reservations.release(job.session_id)
@@ -1936,18 +2055,25 @@ class OmpJobManager:
         persisted = False
         persist_error: str | None = None
         if meta.get("finished_at") is not None:
-            disk_state: str | None = None
+            disk_meta: dict[str, Any] | None = None
             try:
                 with open_job_dir_fd(self._root_ref(), job_id, "omp") as dir_fd:
                     if dir_fd is not None:
                         raw_disk = read_artifact_text(dir_fd, "meta.json")
                         if raw_disk:
                             parsed = json.loads(raw_disk)
-                            if isinstance(parsed, dict) and parsed.get("state") in TERMINAL_STATES:
-                                disk_state = str(parsed["state"])
+                            if isinstance(parsed, dict):
+                                disk_meta = parsed
             except (OSError, json.JSONDecodeError, ValueError, RecursionError):
                 pass
-            meta["state"] = disk_state or "cancelled"
+            if disk_meta is not None:
+                meta = disk_meta
+                if meta.get("state") not in TERMINAL_STATES:
+                    meta["state"] = "cancelled"
+            else:
+                meta = dict(meta)
+                meta["state"] = "cancelled"
+                meta["error"] = None
             meta["terminated"] = True
             meta["idle_sec"] = 0.0
         else:
@@ -2045,7 +2171,7 @@ class OmpJobManager:
                 try:
                     job.persist(force=True)
                     job.persisted_terminal = True
-                    if not job.telemetry.final_text or job.final_text_saved:
+                    if (not job.telemetry.final_text or job.final_text_saved) and not self._active_replay_threads:
                         job.close_dir_fd()
                 except OSError:
                     job.persisted_terminal = False
@@ -2109,6 +2235,12 @@ class OmpJobManager:
         """Terminate all active/unterminated jobs, drain launches & replays, and release resources."""
         self._shutting_down = True
         await self._launches_drained.wait()
+        while self._model_tasks:
+            pending_models = list(self._model_tasks)
+            for t in pending_models:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*pending_models, return_exceptions=True)
 
         for _ in range(3):
             active = [
@@ -2163,9 +2295,14 @@ class OmpJobManager:
             ) and not any(not t.done() for t in self._orphan_cancel_tasks.values()):
                 break
 
-        while self._replay_tasks:
-            await asyncio.gather(*list(self._replay_tasks), return_exceptions=True)
-        for job in self._jobs.values():
+        while self._active_replay_threads:
+            pending_threads = list(self._active_replay_threads)
+            await asyncio.gather(
+                *(asyncio.shield(f) for f in pending_threads), return_exceptions=True
+            )
+        for job in list(self._jobs.values()):
+            self._maybe_retry_terminal_persist(job)
+        for job in list(self._jobs.values()):
             job.close_dir_fd()
         self._reservations.close()
         self._close_state_root_fd()

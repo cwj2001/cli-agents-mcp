@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import errno
 import fcntl
-import hashlib
 import json
 import math
 import os
@@ -13,7 +12,6 @@ import re
 import shutil
 import signal
 import stat
-import tempfile
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -213,176 +211,6 @@ def state_id_from_fd(fd: int | None) -> str | None:
         return f"{st.st_dev}:{st.st_ino}"
     except OSError:
         return None
-
-
-def state_tag_from_id(state_id: str | None) -> str:
-    """Return a short deterministic hex tag binding private temp dirs to a specific state root."""
-    if not state_id:
-        return "nostate"
-    return hashlib.sha256(state_id.encode("ascii", errors="ignore")).hexdigest()[:12]
-
-
-def is_safe_temp_parent_dir(path: str | Path, *, require_writable: bool = True) -> bool:
-    """Return True iff path is an absolute, non-symlink dir that is owner-only or root/owner sticky."""
-    try:
-        p = Path(path)
-        if not p.is_absolute():
-            return False
-        st = os.lstat(p)
-    except OSError:
-        return False
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        return False
-    if require_writable and not os.access(p, os.W_OK | os.X_OK):
-        return False
-    mode = stat.S_IMODE(st.st_mode)
-    euid = os.geteuid()
-    is_owner_private = st.st_uid == euid and (mode & 0o022) == 0
-    is_sticky = bool(mode & stat.S_ISVTX) and st.st_uid in (0, euid)
-    return is_owner_private or is_sticky
-
-
-def create_private_temp_dir(prefix: str) -> tuple[Path, int]:
-    """Create an owner-only 0700 temp directory inside a validated safe parent and return (path, pinned_fd)."""
-    raw_candidates: list[str] = []
-    for cand in (
-        os.environ.get("XDG_RUNTIME_DIR"),
-        os.environ.get("TMPDIR"),
-        tempfile.gettempdir(),
-        "/tmp",
-        "/var/tmp",
-    ):
-        if cand and cand not in raw_candidates:
-            raw_candidates.append(cand)
-
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    last_err: OSError | None = None
-    for base_dir in raw_candidates:
-        if not is_safe_temp_parent_dir(base_dir, require_writable=True):
-            continue
-        try:
-            raw_dir = tempfile.mkdtemp(prefix=prefix, dir=base_dir)
-        except OSError as exc:
-            last_err = exc
-            continue
-        path = Path(raw_dir)
-        try:
-            fd = os.open(path, flags)
-        except BaseException:
-            try:
-                os.rmdir(path)
-            except OSError:
-                pass
-            raise
-        try:
-            os.fchmod(fd, 0o700)
-        except OSError:
-            pass
-        return path, fd
-
-    raise OSError(f"No safe private temp parent directory available{f': {last_err}' if last_err else ''}")
-
-
-def open_verified_stranded_temp_dir(
-    raw_path: str,
-    *,
-    expected_prefix: str,
-    legacy_prefix: str | None = None,
-) -> tuple[Path, int] | None:
-    """Strictly validate and open a stranded private 0700 temp dir for crash recovery.
-
-    Accepts current state-tagged `expected_prefix` directories AND upgrade-compatible
-    untagged `legacy_prefix` directories whose random suffix contains no `-` (so it can
-    never collide with another state root's tagged directory).
-    """
-    if not raw_path or not expected_prefix:
-        return None
-    p = Path(raw_path)
-    if not p.is_absolute() or ".." in p.parts:
-        return None
-    matches_prefix = p.name.startswith(expected_prefix)
-    if not matches_prefix and legacy_prefix and p.name.startswith(legacy_prefix):
-        suffix = p.name[len(legacy_prefix) :]
-        matches_prefix = bool(suffix) and ("-" not in suffix)
-    if not matches_prefix:
-        return None
-    if not is_safe_temp_parent_dir(p.parent, require_writable=False):
-        return None
-    try:
-        st = os.lstat(p)
-    except OSError:
-        return None
-    euid = os.geteuid()
-    if (
-        stat.S_ISLNK(st.st_mode)
-        or not stat.S_ISDIR(st.st_mode)
-        or st.st_uid != euid
-        or stat.S_IMODE(st.st_mode) != 0o700
-    ):
-        return None
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    try:
-        fd = os.open(p, flags)
-    except OSError:
-        return None
-    try:
-        fst = os.fstat(fd)
-        if (
-            (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino)
-            or not stat.S_ISDIR(fst.st_mode)
-            or fst.st_uid != euid
-            or stat.S_IMODE(fst.st_mode) != 0o700
-        ):
-            os.close(fd)
-            return None
-        return p, fd
-    except OSError:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        return None
-
-
-def cleanup_private_temp_dir(path: Path | None, fd: int | None, filenames: tuple[str, ...] = ()) -> None:
-    """Remove known files inside a pinned private temp dir, verify inode match before rmdir, and close fd."""
-    can_rmdir = False
-    if fd is not None:
-        for name in filenames:
-            try:
-                os.unlink(name, dir_fd=fd)
-            except OSError:
-                pass
-        if path is not None:
-            try:
-                st_fd = os.fstat(fd)
-                st_path = os.lstat(path)
-                can_rmdir = (
-                    not stat.S_ISLNK(st_path.st_mode)
-                    and stat.S_ISDIR(st_path.st_mode)
-                    and (st_fd.st_dev, st_fd.st_ino) == (st_path.st_dev, st_path.st_ino)
-                )
-            except OSError:
-                can_rmdir = False
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-    if path is not None and can_rmdir:
-        try:
-            os.rmdir(path)
-        except OSError:
-            pass
 
 
 def ensure_private_dir(path: Path) -> Path:
@@ -1376,8 +1204,25 @@ def is_pgid_alive(pgid: int) -> bool:
         return True
 
 
-def force_kill_pgid_sync(pgid: int) -> None:
+def force_kill_pgid_sync(
+    pgid: int,
+    *,
+    proc: asyncio.subprocess.Process | None = None,
+    leader_start_time: int | None = None,
+    job_id: str | None = None,
+    state_id: str | None = None,
+) -> None:
     """Best-effort synchronous SIGKILL for cancellation-safe emergency cleanup."""
+    if proc is not None or job_id is not None:
+        _signal_live_proc_and_group(
+            pgid,
+            signal.SIGKILL,
+            proc=proc,
+            leader_start_time=leader_start_time,
+            job_id=job_id,
+            state_id=state_id,
+        )
+        return
     if pgid <= 0:
         return
     try:
@@ -1605,37 +1450,120 @@ async def iter_stream_lines(
         yield bytes(buf)
 
 
+def _signal_live_proc_and_group(
+    pgid: int,
+    sig: int,
+    *,
+    proc: asyncio.subprocess.Process | None = None,
+    leader_start_time: int | None = None,
+    job_id: str | None = None,
+    state_id: str | None = None,
+) -> None:
+    """Deliver sig strictly via pidfd_send_signal (or killpg ONLY while proc is live & unreaped)."""
+    if _has_pidfd_support() and (job_id is not None or (proc is not None and proc.returncode is None)):
+        signalled_pids: set[int] = set()
+        if job_id is not None and leader_start_time is not None:
+            pairs, ok = _open_verified_group_pidfds(
+                pgid, leader_start_time, job_id=job_id, state_id=state_id
+            )
+            if ok:
+                try:
+                    for pid, pfd in pairs:
+                        signalled_pids.add(pid)
+                        try:
+                            signal.pidfd_send_signal(pfd, sig)
+                        except OSError:
+                            pass
+                finally:
+                    for _, pfd in pairs:
+                        try:
+                            os.close(pfd)
+                        except OSError:
+                            pass
+        elif job_id is not None:
+            pairs, ok = _open_verified_job_pidfds(job_id, state_id=state_id)
+            if ok:
+                try:
+                    for pid, pfd in pairs:
+                        signalled_pids.add(pid)
+                        try:
+                            signal.pidfd_send_signal(pfd, sig)
+                        except OSError:
+                            pass
+                finally:
+                    for _, pfd in pairs:
+                        try:
+                            os.close(pfd)
+                        except OSError:
+                            pass
+        if proc is not None and proc.returncode is None and proc.pid not in signalled_pids:
+            lfd: int | None = None
+            try:
+                lfd = os.pidfd_open(proc.pid, 0)
+                if proc.returncode is None:
+                    signal.pidfd_send_signal(lfd, sig)
+            except OSError:
+                pass
+            finally:
+                if lfd is not None:
+                    try:
+                        os.close(lfd)
+                    except OSError:
+                        pass
+        return
+
+    # Fallback ONLY when proc is still live & unreaped (its PGID cannot be reused while unreaped)
+    if proc is not None and proc.returncode is None:
+        if pgid > 0:
+            try:
+                os.killpg(pgid, sig)
+                return
+            except OSError:
+                pass
+        try:
+            if sig == signal.SIGKILL:
+                proc.kill()
+            else:
+                proc.terminate()
+        except OSError:
+            pass
+
+
 async def terminate_pgid(
     pgid: int,
     *,
     proc: asyncio.subprocess.Process | None = None,
+    leader_start_time: int | None = None,
+    job_id: str | None = None,
+    state_id: str | None = None,
     grace_sec: float = 5.0,
 ) -> None:
-    """Terminate an entire process group (SIGTERM -> grace -> SIGKILL), including surviving children."""
+    """Terminate an entire process group (SIGTERM -> grace -> SIGKILL) without signalling reused PGIDs."""
     if pgid <= 0 and (proc is None or proc.returncode is not None):
         return
 
-    sent_sigterm = False
-    if pgid > 0:
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-            sent_sigterm = True
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            pass
+    _signal_live_proc_and_group(
+        pgid,
+        signal.SIGTERM,
+        proc=proc,
+        leader_start_time=leader_start_time,
+        job_id=job_id,
+        state_id=state_id,
+    )
 
-    if not sent_sigterm and proc is not None and proc.returncode is None:
-        try:
-            proc.terminate()
-        except ProcessLookupError:
-            pass
+    def _is_group_gone() -> bool:
+        if pgid <= 0:
+            return True
+        if leader_start_time is not None and has_linux_proc():
+            return not bool(find_live_group_pids(pgid, leader_start_time))
+        if job_id is not None and has_linux_proc():
+            return (not bool(find_verified_job_pids(job_id, state_id))) and (not has_live_group_members(pgid))
+        return not has_live_group_members(pgid)
 
     deadline = time.monotonic() + max(0.0, grace_sec)
     while True:
         proc_done = proc is None or proc.returncode is not None
-        group_gone = pgid <= 0 or not is_pgid_alive(pgid)
-        if proc_done and group_gone:
+        if proc_done and _is_group_gone():
             return
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -1650,22 +1578,14 @@ async def terminate_pgid(
         else:
             await asyncio.sleep(min(0.1, remaining))
 
-    if pgid > 0:
-        try:
-            os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            if proc is not None and proc.returncode is None:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-    elif proc is not None and proc.returncode is None:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
+    _signal_live_proc_and_group(
+        pgid,
+        signal.SIGKILL,
+        proc=proc,
+        leader_start_time=leader_start_time,
+        job_id=job_id,
+        state_id=state_id,
+    )
 
     if proc is not None and proc.returncode is None:
         try:
@@ -1688,21 +1608,29 @@ async def drain_readers_after_exit(
     """Drain stdout/stderr after leader exit, clean surviving group members, and close leaked pipes.
 
     Strictly uses pidfd-verified group/job termination (never raw unverified killpg on a
-    potentially reused PGID after eof_grace_sec).
-    Returns True iff the job's process group has no remaining live non-zombie members.
+    potentially reused PGID after eof_grace_sec). When leader_start_time is None (fast-exiting
+    leader), still checks has_live_group_members(pgid) so sanitized-env survivors report
+    group_gone=False without being signalled.
     """
     pending: set[asyncio.Task[Any]] = set(reader_tasks)
     if pending:
         _, pending = await asyncio.wait(pending, timeout=eof_grace_sec)
 
-    def _still_live() -> bool:
+    def _has_signallable_survivors() -> bool:
         if leader_start_time is not None and has_linux_proc():
             return bool(find_live_group_pids(pgid, leader_start_time))
         if job_id is not None and has_linux_proc():
             return bool(find_verified_job_pids(job_id, state_id))
+        return False
+
+    def _has_any_live_group_member() -> bool:
+        if leader_start_time is not None and has_linux_proc():
+            return bool(find_live_group_pids(pgid, leader_start_time))
+        if job_id is not None and has_linux_proc():
+            return bool(find_verified_job_pids(job_id, state_id)) or has_live_group_members(pgid)
         return has_live_group_members(pgid)
 
-    if _still_live():
+    if _has_signallable_survivors():
         if job_id is not None and leader_start_time is not None:
             await terminate_verified_orphan_group(
                 pgid,
@@ -1717,13 +1645,13 @@ async def drain_readers_after_exit(
             _, pending = await asyncio.wait(pending, timeout=eof_grace_sec)
 
     if pending:
-        _close_subprocess_read_pipes(proc)
+        close_subprocess_read_pipes(proc)
         for t in pending:
             t.cancel()
     await asyncio.gather(*reader_tasks, return_exceptions=True)
 
-    if _still_live():
+    if _has_any_live_group_member():
         kill_deadline = time.monotonic() + 1.0
-        while time.monotonic() < kill_deadline and _still_live():
+        while time.monotonic() < kill_deadline and _has_any_live_group_member():
             await asyncio.sleep(0.05)
-    return not _still_live()
+    return not _has_any_live_group_member()

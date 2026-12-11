@@ -204,6 +204,20 @@ elif "MODE=AGENT_END_WITH_USER_PREFIX" in prompt:
         ],
     }})
     sys.exit(0)
+elif "MODE=ASSISTANT_MSG_WITH_NESTED_USER_ROLE" in prompt:
+    # Oversized assistant message_end (> live limit, <= replay cap) containing nested "role": "user" in tool arguments!
+    emit({{
+        "type": "message_end",
+        "message": {{
+            "role": "assistant",
+            "content": [
+                {{"type": "toolCall", "name": "chat", "arguments": {{"messages": [{{"role": "user", "content": "nested"}}]}}}},
+                {{"type": "text", "text": "ASSISTANT_NESTED_ROLE_OK:" + ("N" * 3500)}},
+            ],
+        }},
+    }})
+    emit({{"type": "turn_end"}})
+    sys.exit(0)
 elif "MODE=COST_LIMIT" in prompt:
     sys.exit(3)
 elif "MODE=FAIL" in prompt:
@@ -764,6 +778,9 @@ async def test_round4_hardening_locks_symlink_pinned_root_orphan_resume_and_spoo
                 raise OSError("No space left on device")
             self._written += len(data)
             return self._inner.write(data)
+
+        def fileno(self) -> int:
+            return self._inner.fileno()
 
         def flush(self) -> None:
             self._inner.flush()
@@ -1422,9 +1439,9 @@ async def test_round5_consolidation_lifecycle_replay_watchdog_and_pinning(
     real_term_pgid = omp_manager_mod.terminate_pgid
     real_release = mgr._reservations.release
 
-    async def spy_term_pgid(pgid, *, proc=None, grace_sec=5.0):
+    async def spy_term_pgid(pgid, *, proc=None, grace_sec=5.0, **kwargs):
         order.append("terminate")
-        return await real_term_pgid(pgid, proc=proc, grace_sec=grace_sec)
+        return await real_term_pgid(pgid, proc=proc, grace_sec=grace_sec, **kwargs)
 
     def spy_release(key: str) -> None:
         order.append(f"release:{key}")
@@ -1506,6 +1523,9 @@ async def test_round6_final_tail_omp_fixes(
                 raise OSError("ENOSPC")
             self._written += len(data)
             return self._inner.write(data)
+
+        def fileno(self) -> int:
+            return self._inner.fileno()
 
         def flush(self) -> None:
             self._inner.flush()
@@ -1625,6 +1645,7 @@ async def test_round6_final_tail_omp_fixes(
         persisted_meta = json.loads((peer_dir / "meta.json").read_text())
         assert persisted_meta["state"] == "done"
         assert persisted_meta["terminated"] is True
+        assert persisted_meta.get("error") is None
     finally:
         if peer_helper.poll() is None:
             peer_helper.kill()
@@ -1666,3 +1687,267 @@ async def test_round6_final_tail_omp_fixes(
     await mgr.shutdown()
     with pytest.raises(RuntimeError, match="shutting down"):
         await mgr._recover_events_async(j_ae["job_id"])
+
+
+@pytest.mark.asyncio
+async def test_round7_omp_fixes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _make_fake_omp(tmp_path)
+    state = tmp_path / "r7_omp_state"
+    mgr = OmpJobManager(
+        state_dir=state,
+        omp_bin=str(fake),
+        watchdog_interval_sec=0.1,
+        cancel_grace_sec=0.25,
+        reader_eof_grace_sec=0.2,
+    )
+
+    # 1. [R7 #2.1] Manual cancel() / SIGKILL uses pidfd_send_signal and NEVER calls raw os.killpg
+    killpg_calls: list[tuple[int, int]] = []
+    real_killpg = os.killpg
+
+    def spy_killpg(pgid: int, sig: int) -> None:
+        if sig != 0:
+            killpg_calls.append((pgid, sig))
+        return real_killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", spy_killpg)
+    j_ign = await mgr.start(prompt="MODE=IGNORE_SIGTERM", cwd=str(tmp_path), idle_timeout_sec=60)
+    await asyncio.sleep(0.05)
+    c_res = await mgr.cancel(j_ign["job_id"])
+    assert c_res["state"] == "cancelled"
+    assert killpg_calls == []
+    monkeypatch.undo()
+
+    # 2. [R7 #2.2] drain_readers_after_exit with leader_start_time=None + sanitized-env helper
+    #    returns group_gone=False WITHOUT signalling the unverified helper!
+    sanitized_proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        (
+            "import os, subprocess, sys, time; "
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+            "env={'PATH': os.environ.get('PATH', '/usr/bin:/bin')}, "
+            "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+            "print('leader-done', flush=True)"
+        ),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    assert sanitized_proc.stdout is not None and sanitized_proc.stderr is not None
+    try:
+        r_out = asyncio.create_task(sanitized_proc.stdout.read())
+        r_err = asyncio.create_task(sanitized_proc.stderr.read())
+        await sanitized_proc.wait()
+        gone = await omp_manager_mod.drain_readers_after_exit(
+            sanitized_proc.pid,
+            sanitized_proc,
+            [r_out, r_err],
+            leader_start_time=None,
+            job_id="omp-fastleader0001",
+            state_id=mgr._state_id,
+            eof_grace_sec=0.1,
+            kill_grace_sec=0.1,
+        )
+        assert gone is False
+        assert has_live_group_members(sanitized_proc.pid) is True
+    finally:
+        try:
+            real_killpg(sanitized_proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    # 3. [R7 #2.4b] Assistant message_end with nested "role": "user" in tool arguments is NOT dropped by replay!
+    nested_hdr = (
+        b'{"type":"message_end","message":{"role":"assistant","content":['
+        b'{"type":"toolCall","arguments":{"messages":[{"role": "user","content":"hi"}]}}]}}'
+    )
+    assert omp_manager_mod._omp_replay_header_matches(nested_hdr) is True
+    assert omp_manager_mod._classify_omp_oversized_prefix(nested_hdr) == "message_end"
+    assert omp_manager_mod._omp_replay_header_matches(
+        b'{"type":"message_end","message":{"role":"toolResult","content":[]}}'
+    ) is False
+
+    monkeypatch.setattr(omp_manager_mod, "DEFAULT_STREAM_LIMIT", 2048)
+    monkeypatch.setattr(omp_manager_mod, "MAX_REPLAY_MATCH_LINE_BYTES", 8192)
+    j_nest = await mgr.start(prompt="MODE=ASSISTANT_MSG_WITH_NESTED_USER_ROLE", cwd=str(tmp_path))
+    nest_res = await mgr.wait(j_nest["job_id"])
+    assert nest_res["state"] == "done"
+    assert nest_res["final_text"].startswith("ASSISTANT_NESTED_ROLE_OK:")
+    monkeypatch.undo()
+
+    # 4. [R7 #2.4c] Pinning events_ident from raw_f.fileno() catches events.jsonl rotation before close!
+    monkeypatch.setattr(omp_manager_mod, "FINAL_TEXT_INLINE_LIMIT", 64)
+    real_write_text = omp_manager_mod.atomic_write_artifact_text
+    real_open_append = omp_manager_mod.open_artifact_append
+
+    def fail_final_only(dir_fd, filename, content):
+        if filename == "final.txt":
+            raise OSError("ENOSPC final")
+        return real_write_text(dir_fd, filename, content)
+
+    class _RotateBeforeClose:
+        def __init__(self, inner, path: Path):
+            self._inner = inner
+            self._path = path
+
+        def write(self, data: bytes) -> int:
+            return self._inner.write(data)
+
+        def flush(self) -> None:
+            self._inner.flush()
+
+        def fileno(self) -> int:
+            # Simulate log rotation right before raw_f is closed: replace path with empty new inode!
+            if self._path.exists():
+                self._path.rename(self._path.with_name("events.jsonl.rotated"))
+                self._path.write_text("", encoding="utf-8")
+            return self._inner.fileno()
+
+        def close(self) -> None:
+            self._inner.close()
+
+    rot_job_id_holder: list[str] = []
+
+    def open_append_rotate(dir_fd, filename):
+        f = real_open_append(dir_fd, filename)
+        if filename == "events.jsonl" and f is not None and rot_job_id_holder:
+            return _RotateBeforeClose(f, state / rot_job_id_holder[0] / "events.jsonl")
+        return f
+
+    # Grab job_id via wrapper on _create_job_dirs so _RotateBeforeClose knows exact path
+    orig_create = mgr._create_job_dirs
+
+    def spy_create(job_id: str, *, create_session: bool):
+        rot_job_id_holder.clear()
+        rot_job_id_holder.append(job_id)
+        return orig_create(job_id, create_session=create_session)
+
+    monkeypatch.setattr(mgr, "_create_job_dirs", spy_create)
+    monkeypatch.setattr(omp_manager_mod, "open_artifact_append", open_append_rotate)
+    monkeypatch.setattr(omp_manager_mod, "atomic_write_artifact_text", fail_final_only)
+    j_rot = await mgr.start(prompt="MODE=LONG_TEXT", cwd=str(tmp_path))
+    rot_res = await mgr.wait(j_rot["job_id"])
+    assert rot_res["state"] == "done"
+    assert rot_res["final_text"].startswith("LONG_BODY_")
+    assert len(rot_res["final_text"]) == len("LONG_BODY_") + 240
+    assert "final_text_truncated" not in rot_res
+    assert "final_text_path" not in rot_res
+    monkeypatch.undo()
+
+    # 5. [R7 #2.5a] shutdown() retries unsaved final.txt before closing job_dir_fd!
+    #    j_rot above failed final.txt during wait(); verify final.txt is NOT on disk yet, then shutdown() writes it!
+    assert mgr._jobs[j_rot["job_id"]].final_text_saved is False
+    assert not (state / j_rot["job_id"] / "final.txt").exists()
+
+    # 6. [R7 #2.5c] Peer cancel() on finished owner's surviving helper preserves original disk error (even non-None)
+    err_id = "omp-deadbeef11223344"
+    err_env = dict(os.environ)
+    err_env[JOB_ENV_VAR] = err_id
+    err_env[STATE_ENV_VAR] = state_id_from_fd(mgr._state_root_fd) or ""
+    err_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        env=err_env,
+        start_new_session=True,
+    )
+    try:
+        err_dir = state / err_id
+        (err_dir / "session").mkdir(parents=True)
+        (err_dir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "job_id": err_id,
+                    "session_id": "err-sid",
+                    "session_dir": str(err_dir / "session"),
+                    "state": "failed",
+                    "error": "original provider timeout",
+                    "terminated": False,
+                    "finished_at": 1700000000.0,
+                    "pid": err_proc.pid,
+                    "proc_start_time": get_proc_start_time(err_proc.pid),
+                    "launch_provenance": "env",
+                    "owner_pid": 99999999,
+                    "owner_start_time": 1,
+                    "cwd": str(tmp_path),
+                    "telemetry": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        ec_res = await mgr.cancel(err_id)
+        err_proc.wait(timeout=3.0)
+        assert ec_res["state"] == "failed"
+        assert ec_res["terminated"] is True
+        disk_after = json.loads((err_dir / "meta.json").read_text())
+        assert disk_after["state"] == "failed"
+        assert disk_after["error"] == "original provider timeout"
+        assert disk_after["terminated"] is True
+    finally:
+        if err_proc.poll() is None:
+            err_proc.kill()
+            err_proc.wait()
+
+    # 7. [R7 #2.3] Interrupted shutdown() #1 + second shutdown() #2 waits for running replay thread
+    #    before closing _state_root_fd!
+    rep_started = threading.Event()
+    rep_release = threading.Event()
+    fd_valid_at_exit: list[bool] = []
+    orig_open_file = omp_manager_mod._recover_text_from_omp_events_open_file
+
+    def blocking_worker(fobj):
+        rep_started.set()
+        rep_release.wait(timeout=5.0)
+        try:
+            fd_valid_at_exit.append(mgr._state_root_fd is not None and os.fstat(mgr._state_root_fd).st_ino > 0)
+        except OSError:
+            fd_valid_at_exit.append(False)
+        return orig_open_file(fobj)
+
+    monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", blocking_worker)
+    replay_task = asyncio.create_task(mgr._recover_events_async(j_nest["job_id"]))
+    while not rep_started.is_set():
+        await asyncio.sleep(0.01)
+
+    # First shutdown() gets cancelled while worker thread is still running!
+    sd1 = asyncio.create_task(mgr.shutdown())
+    await asyncio.sleep(0.05)
+    assert not sd1.done()
+    sd1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await sd1
+    assert mgr._state_root_fd is not None  # Still open!
+
+    # Second shutdown() STILL waits for the running worker thread before closing _state_root_fd!
+    sd2 = asyncio.create_task(mgr.shutdown())
+    await asyncio.sleep(0.05)
+    assert not sd2.done()
+    assert mgr._state_root_fd is not None
+    rep_release.set()
+    await asyncio.wait_for(sd2, timeout=5.0)
+    await asyncio.gather(replay_task, return_exceptions=True)
+    assert fd_valid_at_exit == [True]
+    assert mgr._state_root_fd is None
+    # Verify [R7 #2.5a]: shutdown() retried unsaved final.txt for j_rot BEFORE closing job_dir_fd!
+    assert (state / j_rot["job_id"] / "final.txt").read_text(encoding="utf-8").startswith("LONG_BODY_")
+    monkeypatch.undo()
+
+    # 8. [R7 #2.5b] list_models() rejected after shutdown, and active list_models() cancelled & awaited during shutdown!
+    with pytest.raises(RuntimeError, match="shutting down"):
+        await mgr.list_models()
+
+    slow_models = tmp_path / "slow_models_omp.py"
+    slow_models.write_text(
+        f"#!{sys.executable}\nimport time\ntime.sleep(30)\n",
+        encoding="utf-8",
+    )
+    slow_models.chmod(slow_models.stat().st_mode | stat.S_IXUSR)
+    mgr_m = OmpJobManager(state_dir=tmp_path / "r7_m_state", omp_bin=str(slow_models), cancel_grace_sec=0.2)
+    m_call = asyncio.create_task(mgr_m.list_models())
+    await asyncio.sleep(0.1)
+    assert len(mgr_m._model_tasks) > 0
+    await asyncio.wait_for(mgr_m.shutdown(), timeout=5.0)
+    assert len(mgr_m._model_tasks) == 0
+    with pytest.raises(asyncio.CancelledError):
+        await m_call

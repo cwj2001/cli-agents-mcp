@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import stat
 import time
 import tomllib
 import uuid
@@ -33,10 +34,8 @@ from ..runtime import (
     atomic_write_artifact_text,
     binary_bin_dirs,
     build_child_env,
-    cleanup_private_temp_dir,
     close_subprocess_read_pipes,
     create_private_subdir_at,
-    create_private_temp_dir,
     drain_readers_after_exit,
     find_live_group_pids,
     find_verified_group_pids,
@@ -52,14 +51,12 @@ from ..runtime import (
     open_job_dir_fd,
     open_regular_read_fd,
     open_state_root_fd,
-    open_verified_stranded_temp_dir,
     read_artifact_bytes,
     read_artifact_text,
     resolve_binary,
     sanitize_utf8_text,
     stat_regular_ident_at,
     state_id_from_fd,
-    state_tag_from_id,
     terminate_pgid,
     terminate_stray_job_processes,
     terminate_verified_orphan_group,
@@ -74,6 +71,10 @@ VALID_REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", 
 VALID_SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access")
 CODEX_THREAD_NEEDLES = (b'"thread.started"',)
 CODEX_TEXT_NEEDLES = (b'"item.completed"',)
+CODEX_AGENT_MESSAGE_NEEDLES = (
+    b'"type":"agent_message"',
+    b'"type": "agent_message"',
+)
 CODEX_EXCLUDE_HEADER_NEEDLES = (
     b'"type":"command_execution"',
     b'"type": "command_execution"',
@@ -122,7 +123,7 @@ def _recover_text_from_codex_events_open_file(fobj: IO[bytes]) -> tuple[str, boo
         CODEX_TEXT_NEEDLES,
         max_line_bytes=MAX_REPLAY_MATCH_LINE_BYTES,
         exclude_header_needles=CODEX_EXCLUDE_HEADER_NEEDLES,
-        oversized_match_needles=(b'"agent_message"',),
+        oversized_match_needles=CODEX_AGENT_MESSAGE_NEEDLES,
         on_oversized_match=on_oversized_match,
     ):
         if ev.get("type") == "item.completed":
@@ -178,25 +179,6 @@ async def _recover_text_from_codex_events_async(
         raise
 
 
-def _choose_codex_final_text(last_msg_bytes: bytes, streamed: str) -> tuple[str, bool]:
-    """Prefer kernel-isolated stdout `streamed` text over `/tmp` `last_message.txt`.
-
-    Returns (chosen_text, used_last_message). Uses `last_msg_bytes` only as fallback
-    when `streamed` is empty, sanitizing lone UTF-16 surrogates.
-    """
-    b = sanitize_utf8_text(streamed).strip()
-    if b:
-        return b, False
-    if not last_msg_bytes:
-        return "", False
-    try:
-        decoded = last_msg_bytes.decode("utf-8")
-    except UnicodeDecodeError:
-        decoded = last_msg_bytes.decode("utf-8", errors="replace")
-    a = sanitize_utf8_text(decoded).strip()
-    return a, bool(a)
-
-
 @dataclass
 class CodexJob:
     job_id: str
@@ -228,10 +210,7 @@ class CodexJob:
     final_text_ident: tuple[int, int] | None = None
     events_ident: tuple[int, int] | None = None
     spool_complete: bool = True
-    answer_in_events: bool = False
     job_dir_fd: int | None = field(default=None, repr=False)
-    out_tmp_dir: Path | None = field(default=None, repr=False)
-    out_tmp_fd: int | None = field(default=None, repr=False)
     telemetry: CodexTelemetry = field(default_factory=CodexTelemetry)
     stderr_tail: deque[str] = field(default_factory=lambda: deque(maxlen=STDERR_TAIL_LIMIT))
     proc: asyncio.subprocess.Process | None = field(default=None, repr=False)
@@ -250,18 +229,8 @@ class CodexJob:
                 pass
             self.job_dir_fd = None
 
-    def close_out_tmp_fd(self) -> None:
-        """Close out_tmp_fd without deleting out_tmp_dir (used when preserving stranded output on shutdown)."""
-        if self.out_tmp_fd is not None:
-            try:
-                os.close(self.out_tmp_fd)
-            except OSError:
-                pass
-            self.out_tmp_fd = None
-
     def __del__(self) -> None:
         try:
-            self.close_out_tmp_fd()
             self.close_dir_fd()
         except Exception:
             pass
@@ -269,10 +238,6 @@ class CodexJob:
     @property
     def events_path(self) -> Path:
         return self.job_dir / "events.jsonl"
-
-    @property
-    def last_message_path(self) -> Path:
-        return self.job_dir / "last_message.txt"
 
     @property
     def final_text_path(self) -> Path:
@@ -313,7 +278,6 @@ class CodexJob:
             "telemetry": snap,
             "events_path": str(self.events_path),
             "final_text_path": str(self.final_text_path),
-            "out_tmp_dir": str(self.out_tmp_dir) if self.out_tmp_dir is not None else None,
         }
 
     def persist(self, force: bool = False) -> None:
@@ -372,7 +336,7 @@ class CodexJobManager:
         self._inflight_launches = 0
         self._launches_drained = asyncio.Event()
         self._launches_drained.set()
-        self._replay_tasks: set[asyncio.Task[Any]] = set()
+        self._active_replay_threads: set[asyncio.Future[None]] = set()
 
     def _close_state_root_fd(self) -> None:
         if self._state_root_fd is not None:
@@ -385,7 +349,6 @@ class CodexJobManager:
     def __del__(self) -> None:
         try:
             for job in getattr(self, "_jobs", {}).values():
-                job.close_out_tmp_fd()
                 job.close_dir_fd()
             if hasattr(self, "_reservations"):
                 self._reservations.close()
@@ -396,9 +359,6 @@ class CodexJobManager:
     def _root_ref(self) -> int | Path:
         return self._state_root_fd if self._state_root_fd is not None else self.state_dir
 
-    def _temp_dir_prefix(self, job_id: str) -> str:
-        return f"cli-agents-{job_id}-{state_tag_from_id(self._state_id)}-"
-
     async def _recover_events_async(
         self,
         job_id: str,
@@ -408,18 +368,43 @@ class CodexJobManager:
     ) -> tuple[str, bool]:
         if self._shutting_down and not allow_during_shutdown:
             raise RuntimeError("CodexJobManager is shutting down; refusing new replay.")
+        loop = asyncio.get_running_loop()
         cancelled = [False]
+        started = [False]
+        thread_done: asyncio.Future[None] = loop.create_future()
+        self._active_replay_threads.add(thread_done)
+
+        def _mark_thread_done() -> None:
+            if not thread_done.done():
+                thread_done.set_result(None)
+            self._active_replay_threads.discard(thread_done)
+
+        def _run_worker() -> tuple[str, bool]:
+            started[0] = True
+            try:
+                return _recover_text_from_codex_events_worker(
+                    self._root_ref(),
+                    job_id,
+                    cancelled,
+                    pinned_dir_fd,
+                )
+            finally:
+                try:
+                    loop.call_soon_threadsafe(_mark_thread_done)
+                except RuntimeError:
+                    self._active_replay_threads.discard(thread_done)
+
         task: asyncio.Task[tuple[str, bool]] = asyncio.create_task(
-            asyncio.to_thread(
-                _recover_text_from_codex_events_worker,
-                self._root_ref(),
-                job_id,
-                cancelled,
-                pinned_dir_fd,
-            )
+            asyncio.to_thread(_run_worker)
         )
-        self._replay_tasks.add(task)
-        task.add_done_callback(self._replay_tasks.discard)
+
+        def _on_task_done(t: asyncio.Task[tuple[str, bool]]) -> None:
+            if not t.cancelled():
+                t.exception()
+            if not started[0]:
+                _mark_thread_done()
+
+        task.add_done_callback(_on_task_done)
         try:
             return await asyncio.shield(task)
         except BaseException:
@@ -444,11 +429,6 @@ class CodexJobManager:
                         atomic_write_artifact_text(dir_fd, "final.txt", job.telemetry.final_text)
                         job.final_text_ident = stat_regular_ident_at(dir_fd, "final.txt")
                 job.final_text_saved = True
-                if job.out_tmp_dir is not None or job.out_tmp_fd is not None:
-                    cleanup_private_temp_dir(job.out_tmp_dir, job.out_tmp_fd, ("last_message.txt",))
-                    job.out_tmp_dir = None
-                    job.out_tmp_fd = None
-                    job.persisted_terminal = False
             except OSError:
                 pass
         if not job.persisted_terminal:
@@ -461,6 +441,7 @@ class CodexJobManager:
             job.persisted_terminal
             and job.terminated
             and (not job.telemetry.final_text or job.final_text_saved)
+            and not self._active_replay_threads
         ):
             job.close_dir_fd()
             self._evict_old_terminal_jobs()
@@ -690,21 +671,13 @@ class CodexJobManager:
         codex_bin = self._codex_bin()
         job_id = f"codex-{uuid.uuid4().hex[:16]}"
         job_dir_fd: int | None = None
-        out_tmp_dir: Path | None = None
-        out_tmp_fd: int | None = None
         try:
             job_dir, job_dir_fd = self._create_job_dir(job_id)
-            # Note: codex-cli's Node wrapper breaks `/proc/self/fd/<fd>/...` with ENOTDIR,
-            # so -o uses a verified private 0700 temp path bound to state_id + inode-checked cleanup.
-            out_tmp_dir, out_tmp_fd = create_private_temp_dir(self._temp_dir_prefix(job_id))
-            last_msg_path = out_tmp_dir / "last_message.txt"
 
             argv = [
                 codex_bin,
                 "exec",
                 "--json",
-                "-o",
-                str(last_msg_path),
                 "-C",
                 str(cwd_path),
                 "-s",
@@ -729,7 +702,6 @@ class CodexJobManager:
                 argv.extend(["--output-schema", str(resolved_schema)])
             argv.append("-")
         except BaseException:
-            cleanup_private_temp_dir(out_tmp_dir, out_tmp_fd, ("last_message.txt",))
             if job_dir_fd is not None:
                 try:
                     os.close(job_dir_fd)
@@ -751,8 +723,6 @@ class CodexJobManager:
             sandbox=sandbox,
             profile=profile,
             idle_timeout_sec=idle_timeout_sec,
-            out_tmp_dir=out_tmp_dir,
-            out_tmp_fd=out_tmp_fd,
         )
 
     async def review(
@@ -789,19 +759,13 @@ class CodexJobManager:
         codex_bin = self._codex_bin()
         job_id = f"codex-{uuid.uuid4().hex[:16]}"
         job_dir_fd: int | None = None
-        out_tmp_dir: Path | None = None
-        out_tmp_fd: int | None = None
         try:
             job_dir, job_dir_fd = self._create_job_dir(job_id)
-            out_tmp_dir, out_tmp_fd = create_private_temp_dir(self._temp_dir_prefix(job_id))
-            last_msg_path = out_tmp_dir / "last_message.txt"
 
             argv = [
                 codex_bin,
                 "exec",
                 "--json",
-                "-o",
-                str(last_msg_path),
                 "-s",
                 "read-only",
                 "-c",
@@ -824,7 +788,6 @@ class CodexJobManager:
             elif has_prompt:
                 argv.append("-")
         except BaseException:
-            cleanup_private_temp_dir(out_tmp_dir, out_tmp_fd, ("last_message.txt",))
             if job_dir_fd is not None:
                 try:
                     os.close(job_dir_fd)
@@ -846,8 +809,6 @@ class CodexJobManager:
             sandbox="read-only",
             profile=profile,
             idle_timeout_sec=idle_timeout_sec,
-            out_tmp_dir=out_tmp_dir,
-            out_tmp_fd=out_tmp_fd,
         )
 
     async def resume(
@@ -906,8 +867,6 @@ class CodexJobManager:
             )
 
         job_dir_fd: int | None = None
-        out_tmp_dir: Path | None = None
-        out_tmp_fd: int | None = None
         try:
             conflict = self._find_active_job_for_thread(tid_str)
             if conflict is not None:
@@ -918,8 +877,6 @@ class CodexJobManager:
             codex_bin = self._codex_bin()
             new_job_id = f"codex-{uuid.uuid4().hex[:16]}"
             new_job_dir, job_dir_fd = self._create_job_dir(new_job_id)
-            out_tmp_dir, out_tmp_fd = create_private_temp_dir(self._temp_dir_prefix(new_job_id))
-            last_msg_path = out_tmp_dir / "last_message.txt"
 
             argv = [codex_bin, "exec"]
             if eff_profile:
@@ -928,8 +885,6 @@ class CodexJobManager:
                 [
                     "resume",
                     "--json",
-                    "-o",
-                    str(last_msg_path),
                     "--skip-git-repo-check",
                     "-c",
                     'approval_policy="never"',
@@ -943,7 +898,6 @@ class CodexJobManager:
                 argv.extend(["-c", f'model_reasoning_effort="{eff_effort}"'])
             argv.extend([tid_str, "-"])
         except BaseException:
-            cleanup_private_temp_dir(out_tmp_dir, out_tmp_fd, ("last_message.txt",))
             if job_dir_fd is not None:
                 try:
                     os.close(job_dir_fd)
@@ -968,8 +922,6 @@ class CodexJobManager:
             idle_timeout_sec=eff_idle,
             parent_job_id=job_id,
             thread_id=tid_str,
-            out_tmp_dir=out_tmp_dir,
-            out_tmp_fd=out_tmp_fd,
         )
 
     async def _launch_job(
@@ -990,12 +942,11 @@ class CodexJobManager:
         idle_timeout_sec: int,
         parent_job_id: str | None = None,
         thread_id: str | None = None,
-        out_tmp_dir: Path | None = None,
-        out_tmp_fd: int | None = None,
     ) -> dict[str, Any]:
         self._inflight_launches += 1
         self._launches_drained.clear()
         proc: asyncio.subprocess.Process | None = None
+        proc_start_time: int | None = None
         job: CodexJob | None = None
         try:
             if self._shutting_down:
@@ -1010,6 +961,7 @@ class CodexJobManager:
                 start_new_session=True,
                 limit=DEFAULT_STREAM_LIMIT,
             )
+            proc_start_time = get_proc_start_time(proc.pid)
             if self._shutting_down:
                 raise RuntimeError("CodexJobManager is shutting down; terminating newly spawned job.")
             now = time.time()
@@ -1029,12 +981,10 @@ class CodexJobManager:
                 profile=profile,
                 idle_timeout_sec=idle_timeout_sec,
                 pid=proc.pid,
-                proc_start_time=get_proc_start_time(proc.pid),
+                proc_start_time=proc_start_time,
                 started_at=now,
                 last_activity_at=now,
                 last_activity_mono=now_mono,
-                out_tmp_dir=out_tmp_dir,
-                out_tmp_fd=out_tmp_fd,
                 proc=proc,
             )
             job_dir_fd = None  # Ownership transferred to CodexJob
@@ -1047,16 +997,22 @@ class CodexJobManager:
             def _on_supervisor_done(_t: asyncio.Task[None], j: CodexJob = job) -> None:
                 if j.done_event.is_set():
                     return
-                if j.proc is not None and (j.proc.returncode is None or has_live_group_members(j.proc.pid)):
-                    force_kill_pgid_sync(j.proc.pid)
-                j.terminated = not has_live_group_members(j.pid or 0)
+                if j.proc is not None:
+                    force_kill_pgid_sync(
+                        j.proc.pid,
+                        proc=j.proc,
+                        leader_start_time=j.proc_start_time,
+                        job_id=j.job_id,
+                        state_id=self._state_id,
+                    )
+                if j.proc_start_time is not None and has_linux_proc():
+                    j.terminated = not bool(find_live_group_pids(j.pid or 0, j.proc_start_time))
+                else:
+                    j.terminated = not has_live_group_members(j.pid or 0)
                 if j.state == "running":
                     j.state = "failed"
                     j.error = "Supervisor cancelled before starting."
                     j.finished_at = time.time()
-                cleanup_private_temp_dir(j.out_tmp_dir, j.out_tmp_fd, ("last_message.txt",))
-                j.out_tmp_dir = None
-                j.out_tmp_fd = None
                 try:
                     j.persist(force=True)
                     j.persisted_terminal = True
@@ -1070,15 +1026,29 @@ class CodexJobManager:
             job.supervisor_task.add_done_callback(_on_supervisor_done)
         except BaseException:
             self._jobs.pop(job_id, None)
-            # Terminate child FIRST before cleaning up out_tmp_dir or releasing reservation!
+            # Terminate child FIRST before releasing reservation!
             if proc is not None:
                 try:
-                    await asyncio.shield(terminate_pgid(proc.pid, proc=proc, grace_sec=1.0))
+                    await asyncio.shield(
+                        terminate_pgid(
+                            proc.pid,
+                            proc=proc,
+                            leader_start_time=proc_start_time,
+                            job_id=job_id,
+                            state_id=self._state_id,
+                            grace_sec=1.0,
+                        )
+                    )
                 except BaseException:
                     pass
                 finally:
-                    if proc.returncode is None or has_live_group_members(proc.pid):
-                        force_kill_pgid_sync(proc.pid)
+                    force_kill_pgid_sync(
+                        proc.pid,
+                        proc=proc,
+                        leader_start_time=proc_start_time,
+                        job_id=job_id,
+                        state_id=self._state_id,
+                    )
             else:
                 try:
                     await asyncio.shield(
@@ -1086,10 +1056,7 @@ class CodexJobManager:
                     )
                 except BaseException:
                     pass
-            cleanup_private_temp_dir(out_tmp_dir, out_tmp_fd, ("last_message.txt",))
             if job is not None:
-                job.out_tmp_dir = None
-                job.out_tmp_fd = None
                 job.close_dir_fd()
             if job_dir_fd is not None:
                 try:
@@ -1129,7 +1096,14 @@ class CodexJobManager:
             pgid = job.pid or 0
             if job.proc is not None and job.proc.returncode is None:
                 job.terminate_task = asyncio.create_task(
-                    terminate_pgid(pgid, proc=job.proc, grace_sec=self.cancel_grace_sec)
+                    terminate_pgid(
+                        pgid,
+                        proc=job.proc,
+                        leader_start_time=job.proc_start_time,
+                        job_id=job.job_id,
+                        state_id=self._state_id,
+                        grace_sec=self.cancel_grace_sec,
+                    )
                 )
             else:
                 async def _verified_cleanup() -> None:
@@ -1284,6 +1258,12 @@ class CodexJobManager:
                         enqueue_progress(milestone)
             finally:
                 if raw_f is not None:
+                    try:
+                        st = os.fstat(raw_f.fileno())
+                        if stat.S_ISREG(st.st_mode):
+                            job.events_ident = (st.st_dev, st.st_ino)
+                    except (OSError, ValueError):
+                        pass
                     raw_f.close()
 
         async def read_stderr() -> None:
@@ -1341,7 +1321,6 @@ class CodexJobManager:
         stderr_task = asyncio.create_task(read_stderr())
         watchdog_task = asyncio.create_task(idle_watchdog())
 
-        preserve_out_tmp = False
         try:
             try:
                 exit_code = await wait_for_leader_exit(proc)
@@ -1365,79 +1344,50 @@ class CodexJobManager:
 
             job.finished_at = time.time()
             job.terminated = group_gone
-            if job.job_dir_fd is not None:
-                job.events_ident = stat_regular_ident_at(job.job_dir_fd, "events.jsonl")
 
-            last_msg_bytes = b""
-            if job.out_tmp_fd is not None:
-                last_msg_bytes = read_artifact_bytes(job.out_tmp_fd, "last_message.txt")
-
-            streamed = job.telemetry.final_text
-            skipped_oversized = False
-            if (not streamed) or (oversized_after_final_text and job.spool_complete):
-                recovered, skipped_oversized = await self._recover_events_async(
-                    job.job_id, pinned_dir_fd=job.job_dir_fd, allow_during_shutdown=True
-                )
-                if recovered and not (oversized_after_final_text and skipped_oversized):
-                    streamed = recovered
-
-            streamed_clean = sanitize_utf8_text(streamed).strip()
             unrecovered_oversized = False
-            if exit_code == 0 and oversized_after_final_text and (
-                skipped_oversized or not job.spool_complete
-            ):
-                # Streamed text is stale (preceded an unrecovered oversized agent_message).
-                # Only recover from last_message.txt if strict UTF-8 and distinct from stale streamed.
-                recovered_from_out = ""
-                if last_msg_bytes:
-                    try:
-                        cand = sanitize_utf8_text(last_msg_bytes.decode("utf-8")).strip()
-                        if cand and cand != streamed_clean:
-                            recovered_from_out = cand
-                    except UnicodeDecodeError:
-                        recovered_from_out = ""
-                if recovered_from_out:
-                    final_text = recovered_from_out
-                else:
-                    unrecovered_oversized = True
-                    final_text = ""
-            else:
-                final_text, _ = _choose_codex_final_text(last_msg_bytes, streamed)
-
-            if unrecovered_oversized:
+            streamed = job.telemetry.final_text
+            if exit_code == 0 and oversized_after_final_text and not job.spool_complete:
+                unrecovered_oversized = True
                 job.telemetry.final_text = ""
-                job.answer_in_events = False
-            elif final_text:
-                job.telemetry.final_text = final_text
-                job.answer_in_events = bool(streamed_clean) and (final_text == streamed_clean)
-                try:
-                    if job.job_dir_fd is not None:
-                        atomic_write_artifact_text(job.job_dir_fd, "final.txt", final_text)
-                        job.final_text_ident = stat_regular_ident_at(job.job_dir_fd, "final.txt")
-                    else:
-                        with open_job_dir_fd(self._root_ref(), job.job_id, "codex") as dir_fd:
-                            if dir_fd is None:
-                                raise OSError(f"Validated job directory unavailable: {job.job_dir}")
-                            atomic_write_artifact_text(dir_fd, "final.txt", final_text)
-                            job.final_text_ident = stat_regular_ident_at(dir_fd, "final.txt")
-                    job.final_text_saved = True
-                except OSError as exc:
-                    job.error = job.error or f"Warning: failed to write final.txt ({exc})"
-
-            # Only clean up out_tmp_dir if final.txt was saved, last_message.txt was empty,
-            # or a complete events.jsonl already holds the exact answer. Otherwise preserve
-            # out_tmp_dir on disk and in meta.json so restart recovery can recover it!
-            can_cleanup_tmp = (
-                job.final_text_saved
-                or not last_msg_bytes
-                or (job.answer_in_events and job.spool_complete)
-            )
-            if can_cleanup_tmp:
-                cleanup_private_temp_dir(job.out_tmp_dir, job.out_tmp_fd, ("last_message.txt",))
-                job.out_tmp_dir = None
-                job.out_tmp_fd = None
             else:
-                preserve_out_tmp = True
+                need_replay = (not streamed) or (oversized_after_final_text and job.spool_complete)
+                if exit_code == 0 and need_replay:
+                    recovered, skipped_oversized = await self._recover_events_async(
+                        job.job_id, pinned_dir_fd=job.job_dir_fd, allow_during_shutdown=True
+                    )
+                    if oversized_after_final_text and (skipped_oversized or not recovered):
+                        unrecovered_oversized = True
+                        job.telemetry.final_text = ""
+                    elif recovered:
+                        job.telemetry.final_text = recovered
+                elif exit_code != 0 and not streamed and job.spool_complete:
+                    recovered, _ = await self._recover_events_async(
+                        job.job_id, pinned_dir_fd=job.job_dir_fd, allow_during_shutdown=True
+                    )
+                    if recovered:
+                        job.telemetry.final_text = recovered
+
+            if job.telemetry.final_text and not unrecovered_oversized:
+                job.telemetry.final_text = sanitize_utf8_text(job.telemetry.final_text).strip()
+                if job.telemetry.final_text:
+                    try:
+                        if job.job_dir_fd is not None:
+                            atomic_write_artifact_text(
+                                job.job_dir_fd, "final.txt", job.telemetry.final_text
+                            )
+                            job.final_text_ident = stat_regular_ident_at(job.job_dir_fd, "final.txt")
+                        else:
+                            with open_job_dir_fd(self._root_ref(), job.job_id, "codex") as dir_fd:
+                                if dir_fd is None:
+                                    raise OSError(f"Validated job directory unavailable: {job.job_dir}")
+                                atomic_write_artifact_text(
+                                    dir_fd, "final.txt", job.telemetry.final_text
+                                )
+                                job.final_text_ident = stat_regular_ident_at(dir_fd, "final.txt")
+                        job.final_text_saved = True
+                    except OSError as exc:
+                        job.error = job.error or f"Warning: failed to write final.txt ({exc})"
 
             if job.state == "running":
                 if unrecovered_oversized:
@@ -1463,7 +1413,6 @@ class CodexJobManager:
                     else f"Warning: failed to persist meta.json ({exc})"
                 )
         except BaseException as exc:
-            preserve_out_tmp = False
             stop_progress_queue()
             close_subprocess_read_pipes(proc)
             for t in (watchdog_task, stdin_task, stdout_task, stderr_task, progress_task):
@@ -1475,13 +1424,25 @@ class CodexJobManager:
             if proc.returncode is None:
                 try:
                     await asyncio.shield(
-                        terminate_pgid(pgid, proc=proc, grace_sec=min(1.0, self.cancel_grace_sec))
+                        terminate_pgid(
+                            pgid,
+                            proc=proc,
+                            leader_start_time=job.proc_start_time,
+                            job_id=job.job_id,
+                            state_id=self._state_id,
+                            grace_sec=min(1.0, self.cancel_grace_sec),
+                        )
                     )
                 except BaseException:
                     pass
                 finally:
-                    if proc.returncode is None or has_live_group_members(pgid):
-                        force_kill_pgid_sync(pgid)
+                    force_kill_pgid_sync(
+                        pgid,
+                        proc=proc,
+                        leader_start_time=job.proc_start_time,
+                        job_id=job.job_id,
+                        state_id=self._state_id,
+                    )
             elif not job.terminated:
                 try:
                     await asyncio.shield(
@@ -1510,15 +1471,11 @@ class CodexJobManager:
                 pass
             raise
         finally:
-            if not preserve_out_tmp:
-                cleanup_private_temp_dir(job.out_tmp_dir, job.out_tmp_fd, ("last_message.txt",))
-                job.out_tmp_dir = None
-                job.out_tmp_fd = None
             if (
                 job.persisted_terminal
                 and job.terminated
                 and (not job.telemetry.final_text or job.final_text_saved)
-                and not self._replay_tasks
+                and not self._active_replay_threads
             ):
                 job.close_dir_fd()
             for tid in reserved_threads:
@@ -1686,7 +1643,7 @@ class CodexJobManager:
             source: Path | None = None
             if job.final_text_saved:
                 source = verify_path_matches_ident(job.final_text_ident, job.final_text_path)
-            elif job.spool_complete and job.answer_in_events:
+            elif job.spool_complete:
                 source = verify_path_matches_ident(job.events_ident, job.events_path)
             return self._format_terminal_result(job.to_meta(), job.telemetry.final_text, source)
 
@@ -1710,87 +1667,44 @@ class CodexJobManager:
             )
 
         final_text = ""
-        last_msg_bytes = b""
-        last_msg_from_job_dir = False
         source_path: Path | None = None
         with open_job_dir_fd(self._root_ref(), job_id, "codex") as dir_fd:
             if dir_fd is not None:
                 final_text = read_artifact_text(dir_fd, "final.txt")
                 if final_text:
                     source_path = verify_artifact_path_matches_fd(dir_fd, "final.txt", job_dir / "final.txt")
-                else:
-                    last_msg_bytes = read_artifact_bytes(dir_fd, "last_message.txt")
-                    last_msg_from_job_dir = bool(last_msg_bytes)
-
-        stranded_path: Path | None = None
-        stranded_fd: int | None = None
         if not final_text:
-            raw_out_tmp = meta.get("out_tmp_dir")
-            if not last_msg_bytes and isinstance(raw_out_tmp, str) and raw_out_tmp:
-                stranded = open_verified_stranded_temp_dir(
-                    raw_out_tmp,
-                    expected_prefix=self._temp_dir_prefix(job_id),
-                    legacy_prefix=f"cli-agents-{job_id}-",
+            ev_text, skipped_oversized = await self._recover_events_async(job_id)
+            if skipped_oversized:
+                meta = dict(meta)
+                meta["state"] = "failed"
+                meta["error"] = (
+                    meta.get("error")
+                    or f"Final assistant response exceeded replay limit ({MAX_REPLAY_MATCH_LINE_BYTES} bytes); "
+                    f"inspect raw log at {meta.get('events_path') or (job_dir / 'events.jsonl')}."
                 )
-                if stranded is not None:
-                    stranded_path, stranded_fd = stranded
-                    last_msg_bytes = read_artifact_bytes(stranded_fd, "last_message.txt")
-
-            try:
-                ev_text, skipped_oversized = await self._recover_events_async(job_id)
-                chosen, used_last_msg = _choose_codex_final_text(last_msg_bytes, ev_text)
-                if skipped_oversized and not (
-                    used_last_msg and chosen and chosen != sanitize_utf8_text(ev_text).strip()
-                ):
-                    meta = dict(meta)
-                    meta["state"] = "failed"
-                    meta["error"] = (
-                        meta.get("error")
-                        or f"Final assistant response exceeded replay limit ({MAX_REPLAY_MATCH_LINE_BYTES} bytes); "
-                        f"inspect raw log at {meta.get('events_path') or (job_dir / 'events.jsonl')}."
-                    )
-                    final_text = ""
-                    source_path = None
-                elif chosen:
-                    final_text = chosen
-                    with open_job_dir_fd(self._root_ref(), job_id, "codex") as dir_fd:
-                        if dir_fd is not None:
-                            if stranded_fd is not None:
-                                # Only unlink/rmdir stranded out_tmp_dir AFTER atomically persisting final.txt!
-                                try:
-                                    atomic_write_artifact_text(dir_fd, "final.txt", final_text)
-                                    cleanup_private_temp_dir(
-                                        stranded_path, stranded_fd, ("last_message.txt",)
-                                    )
-                                    stranded_path = None
-                                    stranded_fd = None
-                                    source_path = verify_artifact_path_matches_fd(
-                                        dir_fd, "final.txt", job_dir / "final.txt"
-                                    )
-                                except OSError:
-                                    # Preserve stranded out_tmp_dir so a later wait() can still recover it!
-                                    source_path = None
-                            elif used_last_msg:
-                                if last_msg_from_job_dir:
-                                    source_path = verify_artifact_path_matches_fd(
-                                        dir_fd, "last_message.txt", job_dir / "last_message.txt"
-                                    )
-                                else:
-                                    source_path = None
-                            else:
+                final_text = ""
+                source_path = None
+            elif ev_text:
+                final_text = sanitize_utf8_text(ev_text).strip()
+                with open_job_dir_fd(self._root_ref(), job_id, "codex") as dir_fd:
+                    if dir_fd is not None:
+                        source_path = verify_artifact_path_matches_fd(
+                            dir_fd, "events.jsonl", job_dir / "events.jsonl"
+                        )
+            else:
+                # Minimal read-only fallback for legacy job directories containing last_message.txt
+                with open_job_dir_fd(self._root_ref(), job_id, "codex") as dir_fd:
+                    if dir_fd is not None:
+                        raw_last = read_artifact_bytes(dir_fd, "last_message.txt")
+                        if raw_last:
+                            final_text = sanitize_utf8_text(
+                                raw_last.decode("utf-8", errors="replace")
+                            ).strip()
+                            if final_text:
                                 source_path = verify_artifact_path_matches_fd(
-                                    dir_fd, "events.jsonl", job_dir / "events.jsonl"
+                                    dir_fd, "last_message.txt", job_dir / "last_message.txt"
                                 )
-                elif stranded_fd is not None:
-                    cleanup_private_temp_dir(stranded_path, stranded_fd, ("last_message.txt",))
-                    stranded_path = None
-                    stranded_fd = None
-            finally:
-                if stranded_fd is not None:
-                    try:
-                        os.close(stranded_fd)
-                    except OSError:
-                        pass
         return self._format_terminal_result(meta, final_text, source_path)
 
     def status(self, job_id: str | None = None) -> dict[str, Any]:
@@ -1920,18 +1834,25 @@ class CodexJobManager:
         persisted = False
         persist_error: str | None = None
         if meta.get("finished_at") is not None:
-            disk_state: str | None = None
+            disk_meta: dict[str, Any] | None = None
             try:
                 with open_job_dir_fd(self._root_ref(), job_id, "codex") as dir_fd:
                     if dir_fd is not None:
                         raw_disk = read_artifact_text(dir_fd, "meta.json")
                         if raw_disk:
                             parsed = json.loads(raw_disk)
-                            if isinstance(parsed, dict) and parsed.get("state") in TERMINAL_STATES:
-                                disk_state = str(parsed["state"])
+                            if isinstance(parsed, dict):
+                                disk_meta = parsed
             except (OSError, json.JSONDecodeError, ValueError, RecursionError):
                 pass
-            meta["state"] = disk_state or "cancelled"
+            if disk_meta is not None:
+                meta = disk_meta
+                if meta.get("state") not in TERMINAL_STATES:
+                    meta["state"] = "cancelled"
+            else:
+                meta = dict(meta)
+                meta["state"] = "cancelled"
+                meta["error"] = None
             meta["terminated"] = True
             meta["idle_sec"] = 0.0
         else:
@@ -2029,7 +1950,7 @@ class CodexJobManager:
                 try:
                     job.persist(force=True)
                     job.persisted_terminal = True
-                    if not job.telemetry.final_text or job.final_text_saved:
+                    if (not job.telemetry.final_text or job.final_text_saved) and not self._active_replay_threads:
                         job.close_dir_fd()
                 except OSError:
                     job.persisted_terminal = False
@@ -2147,10 +2068,14 @@ class CodexJobManager:
             ) and not any(not t.done() for t in self._orphan_cancel_tasks.values()):
                 break
 
-        while self._replay_tasks:
-            await asyncio.gather(*list(self._replay_tasks), return_exceptions=True)
-        for job in self._jobs.values():
-            job.close_out_tmp_fd()
+        while self._active_replay_threads:
+            pending_threads = list(self._active_replay_threads)
+            await asyncio.gather(
+                *(asyncio.shield(f) for f in pending_threads), return_exceptions=True
+            )
+        for job in list(self._jobs.values()):
+            self._maybe_retry_terminal_persist(job)
+        for job in list(self._jobs.values()):
             job.close_dir_fd()
         self._reservations.close()
         self._close_state_root_fd()
