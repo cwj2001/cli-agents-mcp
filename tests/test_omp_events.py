@@ -304,3 +304,147 @@ def test_resolve_apply_records_ast_edit_files_and_discard_does_not() -> None:
         0.0,
     )
     assert tel.touched_files == ["src/a.py", "src/b.py"]
+
+
+def test_bash_dispatched_resolve_records_applied_files_without_false_positives() -> None:
+    tel = OmpTelemetry()
+
+    # 1. Normal bash command (no toolCommands) -> no touched files
+    tel.apply_event(
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "b0",
+            "toolName": "bash",
+            "isError": False,
+            "result": {"content": [{"type": "text", "text": "ok"}], "details": {}},
+        },
+        1.0,
+        0.0,
+    )
+    assert tel.touched_files == []
+
+    # 2. Discarded, help-mode, non-zero exitCode, reject, or errored bash resolve -> no touched files
+    for idx, ev in enumerate(
+        [
+            {
+                "type": "tool_execution_end",
+                "toolCallId": "b1",
+                "toolName": "bash",
+                "isError": False,
+                "result": {
+                    "details": {
+                        "toolCommands": [
+                            {
+                                "tool": "resolve",
+                                "mode": "execute",
+                                "exitCode": 0,
+                                "inner": {
+                                    "action": "discard",
+                                    "sourceToolName": "ast_edit",
+                                    "sourceResultDetails": {"files": ["src/discarded.py"]},
+                                },
+                            },
+                            {
+                                "tool": "resolve",
+                                "mode": "help",
+                                "exitCode": 0,
+                                "inner": {
+                                    "action": "apply",
+                                    "sourceResultDetails": {"files": ["src/help.py"]},
+                                },
+                            },
+                            {
+                                "tool": "resolve",
+                                "mode": "execute",
+                                "exitCode": 1,
+                                "inner": {
+                                    "action": "apply",
+                                    "sourceResultDetails": {"files": ["src/failed_cmd.py"]},
+                                },
+                            },
+                            {
+                                "tool": "reject",
+                                "mode": "execute",
+                                "exitCode": 0,
+                                "inner": {
+                                    "action": "discard",
+                                    "sourceResultDetails": {"files": ["src/rejected.py"]},
+                                },
+                            },
+                            {
+                                "tool": "ast_edit",
+                                "mode": "execute",
+                                "exitCode": 0,
+                                "args": {"paths": ["src/preview.py"]},
+                                "inner": {"applied": False, "files": ["src/preview.py"]},
+                            },
+                        ]
+                    }
+                },
+            },
+            {
+                "type": "tool_execution_end",
+                "toolCallId": "b2",
+                "toolName": "bash",
+                "isError": True,
+                "result": {
+                    "details": {
+                        "toolCommands": [
+                            {
+                                "tool": "resolve",
+                                "mode": "execute",
+                                "exitCode": 0,
+                                "inner": {
+                                    "action": "apply",
+                                    "sourceResultDetails": {"files": ["src/errored_outer.py"]},
+                                },
+                            }
+                        ]
+                    }
+                },
+            },
+        ]
+    ):
+        tel.apply_event(ev, 2.0 + idx, 0.0)
+    assert tel.touched_files == []
+
+    # 3. Applied bash-dispatched resolve + applied bash-dispatched ast_edit -> recorded
+    tel.apply_event(
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "b3",
+            "toolName": "bash",
+            "isError": False,
+            "result": {
+                "details": {
+                    "toolCommands": [
+                        {
+                            "tool": "resolve",
+                            "mode": "execute",
+                            "exitCode": 0,
+                            "args": {"reason": "looks good"},
+                            "inner": {
+                                "action": "apply",
+                                "reason": "looks good",
+                                "sourceToolName": "ast_edit",
+                                "sourceResultDetails": {
+                                    "applied": True,
+                                    "files": ["src/from_bash.py"],
+                                    "fileChanges": [{"path": "src/from_bash_2.py", "count": 1}],
+                                },
+                            },
+                        },
+                        {
+                            "tool": "ast_edit",
+                            "mode": "execute",
+                            "exitCode": 0,
+                            "inner": {"applied": True, "files": ["src/direct_bash_ast.py"]},
+                        },
+                    ]
+                }
+            },
+        },
+        4.0,
+        0.0,
+    )
+    assert tel.touched_files == ["src/from_bash.py", "src/from_bash_2.py", "src/direct_bash_ast.py"]

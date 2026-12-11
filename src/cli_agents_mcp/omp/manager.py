@@ -10,7 +10,7 @@ import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from ..runtime import (
     DEFAULT_IDLE_TIMEOUT_SEC,
@@ -19,6 +19,7 @@ from ..runtime import (
     JOB_ENV_VAR,
     JOB_ID_RE,
     MAX_CACHED_TERMINAL_JOBS,
+    MAX_REPLAY_MATCH_LINE_BYTES,
     PROGRESS_CALLBACK_TIMEOUT_SEC,
     PROGRESS_QUEUE_MAXSIZE,
     STATE_ENV_VAR,
@@ -36,10 +37,11 @@ from ..runtime import (
     find_verified_group_pids,
     force_kill_pgid_sync,
     get_proc_start_time,
+    is_group_live,
     is_pgid_alive,
     is_same_process,
     is_unverified_legacy_group_live,
-    iter_matching_jsonl_fd,
+    iter_matching_jsonl_file,
     iter_stream_lines,
     open_artifact_append,
     open_job_dir_fd,
@@ -48,9 +50,11 @@ from ..runtime import (
     read_artifact_text,
     resolve_binary,
     state_id_from_fd,
+    supports_proc_self_fd,
     terminate_pgid,
     terminate_verified_orphan_group,
     validate_job_id,
+    verify_artifact_path_matches_fd,
     wait_for_leader_exit,
 )
 from .events import OmpTelemetry, extract_final_text, extract_text_from_content
@@ -62,37 +66,55 @@ OMP_TEXT_NEEDLES = (b'"agent_end"', b'"message_end"')
 ACTIVE_OR_ORPHAN_STATES = ("running", "orphaned", "orphaned_unverified")
 
 
-def _recover_text_from_omp_events_open_fd(fd: int) -> str:
-    """Recover final assistant text from an open events.jsonl fd in bounded memory."""
+def _recover_text_from_omp_events_open_file(fobj: IO[bytes]) -> tuple[str, bool]:
+    """Recover final assistant text from an owned events.jsonl file in bounded memory.
+
+    Returns (last_text, skipped_oversized_after_last_text).
+    """
     last_text = ""
-    for ev in iter_matching_jsonl_fd(fd, OMP_TEXT_NEEDLES):
+    skipped_oversized_after_last = False
+
+    def on_oversized_match() -> None:
+        nonlocal skipped_oversized_after_last
+        skipped_oversized_after_last = True
+
+    for ev in iter_matching_jsonl_file(
+        fobj,
+        OMP_TEXT_NEEDLES,
+        max_line_bytes=MAX_REPLAY_MATCH_LINE_BYTES,
+        on_oversized_match=on_oversized_match,
+    ):
         ev_type = ev.get("type")
         if ev_type == "agent_end":
             txt = extract_final_text(ev.get("messages"))
             if txt:
                 last_text = txt
+                skipped_oversized_after_last = False
         elif ev_type == "message_end":
             msg = ev.get("message")
             if isinstance(msg, dict) and msg.get("role") == "assistant":
                 txt = extract_text_from_content(msg.get("content"))
                 if txt:
                     last_text = txt
-    return last_text
+                    skipped_oversized_after_last = False
+    return last_text, skipped_oversized_after_last
 
 
-async def _recover_text_from_omp_events_async(state_root: int | Path, job_id: str) -> str:
+async def _recover_text_from_omp_events_async(state_root: int | Path, job_id: str) -> tuple[str, bool]:
     with open_job_dir_fd(state_root, job_id, "omp") as dir_fd:
         ev_fd = open_regular_read_fd(dir_fd, "events.jsonl") if dir_fd is not None else None
     if ev_fd is None:
-        return ""
+        return "", False
     try:
-        return await asyncio.to_thread(_recover_text_from_omp_events_open_fd, ev_fd)
+        fobj = os.fdopen(ev_fd, "rb")
     except BaseException:
         try:
             os.close(ev_fd)
         except OSError:
             pass
         raise
+    # Ownership of ev_fd now belongs strictly to fobj; worker's `with fobj:` closes it exactly once.
+    return await asyncio.to_thread(_recover_text_from_omp_events_open_file, fobj)
 
 
 @dataclass
@@ -258,7 +280,9 @@ class OmpJobManager:
             return []
         return [name for name in entries if name.startswith("omp-") and JOB_ID_RE.match(name)]
 
-    def _create_job_dirs(self, job_id: str, *, create_session: bool) -> tuple[Path, Path]:
+    def _create_job_dirs(
+        self, job_id: str, *, create_session: bool
+    ) -> tuple[Path, Path, int | None]:
         validate_job_id(job_id, "omp")
         root_fd = self._state_root_fd
         owned_root = False
@@ -271,6 +295,10 @@ class OmpJobManager:
             job_fd = create_private_subdir_at(root_fd, job_id)
             if create_session:
                 sess_fd = create_private_subdir_at(job_fd, "session")
+            job_dir = self.state_dir / job_id
+            ret_sess_fd = sess_fd
+            sess_fd = None  # Ownership transferred to caller
+            return job_dir, job_dir / "session", ret_sess_fd
         finally:
             if sess_fd is not None:
                 try:
@@ -287,15 +315,59 @@ class OmpJobManager:
                     os.close(root_fd)
                 except OSError:
                     pass
-        job_dir = self.state_dir / job_id
-        return job_dir, job_dir / "session"
+
+    def _open_pinned_session_dir_fd(self, raw_session_dir: str) -> tuple[Path, int]:
+        """Validate session_dir layout and open its pinned O_DIRECTORY|O_NOFOLLOW fd via _state_root_fd."""
+        raw_path = Path(raw_session_dir)
+        if ".." in raw_path.parts:
+            raise ValueError(f"Session directory escapes state_dir: {raw_session_dir}")
+        norm_path = Path(os.path.abspath(str(raw_path)))
+        try:
+            rel_parts = norm_path.relative_to(self.state_dir).parts
+        except ValueError as exc:
+            raise ValueError(f"Session directory escapes state_dir: {raw_session_dir}") from exc
+        if len(rel_parts) != 2 or rel_parts[1] != "session":
+            raise ValueError(f"Invalid session directory layout: {raw_session_dir}")
+        owner_job_id = validate_job_id(rel_parts[0], "omp")
+        with open_job_dir_fd(self._root_ref(), owner_job_id, "omp") as parent_fd:
+            if parent_fd is None:
+                raise ValueError(f"Session directory no longer exists: {norm_path}")
+            try:
+                sfd = os.open(
+                    "session",
+                    os.O_RDONLY
+                    | getattr(os, "O_DIRECTORY", 0)
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0),
+                    dir_fd=parent_fd,
+                )
+            except OSError as exc:
+                raise ValueError(f"Session directory unavailable or symlinked: {norm_path}") from exc
+        if not supports_proc_self_fd():
+            try:
+                st_pinned = os.fstat(sfd)
+                st_path = os.lstat(norm_path)
+                if (st_pinned.st_dev, st_pinned.st_ino) != (st_path.st_dev, st_path.st_ino):
+                    raise ValueError(f"Session directory no longer matches pinned state root: {norm_path}")
+            except OSError as exc:
+                os.close(sfd)
+                raise ValueError(f"Session directory unavailable or symlinked: {norm_path}") from exc
+            except BaseException:
+                os.close(sfd)
+                raise
+        return norm_path, sfd
 
     def _find_active_job_for_session(self, session_id: str) -> tuple[str, str] | None:
         """Check in-memory and pinned disk jobs for any live or orphaned job sharing session_id."""
         for jid, job in self._jobs.items():
             sid = job.telemetry.session_id or job.session_id
-            if sid == session_id and (job.state not in TERMINAL_STATES or not job.done_event.is_set()):
-                return jid, job.state
+            if sid == session_id and (
+                job.state not in TERMINAL_STATES
+                or not job.done_event.is_set()
+                or (not job.terminated and is_group_live(job.pid or 0))
+            ):
+                eff_state = "orphaned" if (job.done_event.is_set() and not job.terminated) else job.state
+                return jid, eff_state
         for jid in self._iter_disk_job_ids():
             if jid in self._jobs:
                 continue
@@ -478,7 +550,7 @@ class OmpJobManager:
         *,
         omp_bin: str,
         cwd_path: Path,
-        session_dir: Path,
+        session_dir: str | Path,
         session_id: str,
         model: str | None,
         thinking: str | None,
@@ -563,27 +635,41 @@ class OmpJobManager:
         omp_bin = self._omp_bin()
         job_id = f"omp-{uuid.uuid4().hex[:10]}"
         session_id = str(uuid.uuid4())
-        job_dir, session_dir = self._create_job_dirs(job_id, create_session=True)
-        norm_add_dirs = list(add_dirs) if add_dirs else None
-
-        argv = self._build_omp_argv(
-            omp_bin=omp_bin,
-            cwd_path=cwd_path,
-            session_dir=session_dir,
-            session_id=session_id,
-            model=model,
-            thinking=thinking,
-            preset=preset,
-            read_only=read_only,
-            tools=tools,
-            service_tier=service_tier,
-            max_cost_usd=max_cost_usd,
-            profile=profile,
-            add_dirs=norm_add_dirs,
-            is_resume=False,
-        )
         if not self._reservations.try_acquire(session_id):
             raise ValueError(f"Session '{session_id}' already has an active job.")
+        session_fd: int | None = None
+        try:
+            job_dir, session_dir, session_fd = self._create_job_dirs(job_id, create_session=True)
+            norm_add_dirs = list(add_dirs) if add_dirs else None
+            pinned_session_arg: str | Path = (
+                f"/proc/self/fd/{session_fd}"
+                if (session_fd is not None and supports_proc_self_fd())
+                else session_dir
+            )
+            argv = self._build_omp_argv(
+                omp_bin=omp_bin,
+                cwd_path=cwd_path,
+                session_dir=pinned_session_arg,
+                session_id=session_id,
+                model=model,
+                thinking=thinking,
+                preset=preset,
+                read_only=read_only,
+                tools=tools,
+                service_tier=service_tier,
+                max_cost_usd=max_cost_usd,
+                profile=profile,
+                add_dirs=norm_add_dirs,
+                is_resume=False,
+            )
+        except BaseException:
+            if session_fd is not None:
+                try:
+                    os.close(session_fd)
+                except OSError:
+                    pass
+            self._reservations.release(session_id)
+            raise
         return await self._launch_job(
             omp_bin=omp_bin,
             argv=argv,
@@ -592,6 +678,7 @@ class OmpJobManager:
             session_id=session_id,
             job_dir=job_dir,
             session_dir=session_dir,
+            session_fd=session_fd,
             cwd=str(cwd_path),
             model=model,
             thinking=thinking,
@@ -632,36 +719,7 @@ class OmpJobManager:
             )
 
         session_id = str(prior["session_id"])
-        raw_session_dir = Path(prior["session_dir"])
-        if raw_session_dir.is_symlink():
-            raise ValueError(f"Session directory must not be a symlink: {raw_session_dir}")
-        session_dir = raw_session_dir.resolve()
-        if self.state_dir not in session_dir.parents:
-            raise ValueError(f"Session directory escapes state_dir: {session_dir}")
-        try:
-            rel_parts = session_dir.relative_to(self.state_dir).parts
-        except ValueError as exc:
-            raise ValueError(f"Session directory escapes state_dir: {session_dir}") from exc
-        if len(rel_parts) != 2 or rel_parts[1] != "session":
-            raise ValueError(f"Invalid session directory layout: {session_dir}")
-        with open_job_dir_fd(self._root_ref(), rel_parts[0], "omp") as parent_fd:
-            if parent_fd is None:
-                raise ValueError(f"Session directory no longer exists: {session_dir}")
-            try:
-                sfd = os.open(
-                    "session",
-                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
-                    dir_fd=parent_fd,
-                )
-                try:
-                    st_pinned = os.fstat(sfd)
-                    st_path = os.lstat(session_dir)
-                    if (st_pinned.st_dev, st_pinned.st_ino) != (st_path.st_dev, st_path.st_ino):
-                        raise ValueError(f"Session directory no longer matches pinned state root: {session_dir}")
-                finally:
-                    os.close(sfd)
-            except OSError as exc:
-                raise ValueError(f"Session directory unavailable or symlinked: {session_dir}") from exc
+        raw_session_dir = str(prior["session_dir"])
 
         eff_cwd = str(prior["cwd"])
         eff_model = model if model is not None else prior.get("requested_model")
@@ -697,6 +755,7 @@ class OmpJobManager:
                 f"Session '{session_id}' already has an active job; wait or cancel it first."
             )
 
+        session_fd: int | None = None
         try:
             conflict = self._find_active_job_for_session(session_id)
             if conflict is not None:
@@ -704,13 +763,17 @@ class OmpJobManager:
                     f"Session '{session_id}' already has an active or orphaned job "
                     f"'{conflict[0]}' (state='{conflict[1]}'); wait or cancel it first."
                 )
+            session_dir, session_fd = self._open_pinned_session_dir_fd(raw_session_dir)
             omp_bin = self._omp_bin()
             new_job_id = f"omp-{uuid.uuid4().hex[:10]}"
-            new_job_dir, _ = self._create_job_dirs(new_job_id, create_session=False)
+            new_job_dir, _, _ = self._create_job_dirs(new_job_id, create_session=False)
+            pinned_session_arg: str | Path = (
+                f"/proc/self/fd/{session_fd}" if supports_proc_self_fd() else session_dir
+            )
             argv = self._build_omp_argv(
                 omp_bin=omp_bin,
                 cwd_path=cwd_path,
-                session_dir=session_dir,
+                session_dir=pinned_session_arg,
                 session_id=session_id,
                 model=eff_model,
                 thinking=eff_thinking,
@@ -724,6 +787,11 @@ class OmpJobManager:
                 is_resume=True,
             )
         except BaseException:
+            if session_fd is not None:
+                try:
+                    os.close(session_fd)
+                except OSError:
+                    pass
             self._reservations.release(session_id)
             raise
 
@@ -735,6 +803,7 @@ class OmpJobManager:
             session_id=session_id,
             job_dir=new_job_dir,
             session_dir=session_dir,
+            session_fd=session_fd,
             cwd=str(cwd_path),
             model=eff_model,
             thinking=eff_thinking,
@@ -759,6 +828,7 @@ class OmpJobManager:
         session_id: str,
         job_dir: Path,
         session_dir: Path,
+        session_fd: int | None = None,
         cwd: str,
         model: str | None,
         thinking: str | None,
@@ -774,16 +844,28 @@ class OmpJobManager:
     ) -> dict[str, Any]:
         proc: asyncio.subprocess.Process | None = None
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                cwd=cwd,
-                stdin=asyncio.subprocess.PIPE if prompt is not None else asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=self._child_env(omp_bin, job_id=job_id),
-                start_new_session=True,
-                limit=DEFAULT_STREAM_LIMIT,
+            pass_fds: tuple[int, ...] = (
+                (session_fd,) if (session_fd is not None and supports_proc_self_fd()) else ()
             )
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *argv,
+                    cwd=cwd,
+                    stdin=asyncio.subprocess.PIPE if prompt is not None else asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=self._child_env(omp_bin, job_id=job_id),
+                    start_new_session=True,
+                    pass_fds=pass_fds,
+                    limit=DEFAULT_STREAM_LIMIT,
+                )
+            finally:
+                if session_fd is not None:
+                    try:
+                        os.close(session_fd)
+                    except OSError:
+                        pass
+                    session_fd = None
             now = time.time()
             job = OmpJob(
                 job_id=job_id,
@@ -1019,7 +1101,7 @@ class OmpJobManager:
         try:
             try:
                 exit_code = await wait_for_leader_exit(proc)
-                await drain_readers_after_exit(
+                group_gone = await drain_readers_after_exit(
                     pgid,
                     proc,
                     [stdout_task, stderr_task],
@@ -1035,19 +1117,28 @@ class OmpJobManager:
 
             job.exit_code = exit_code
             job.finished_at = time.time()
-            job.terminated = True
+            job.terminated = group_gone
 
             # Only replay spool when live answer is missing, OR a later assistant/agent_end
             # line overflowed AND the spool is complete (never let partial spool overwrite live answer).
+            unrecovered_oversized = False
             need_replay = (not job.telemetry.final_text) or (
                 oversized_after_final_text and job.spool_complete
             )
             if exit_code == 0 and need_replay:
-                recovered = await _recover_text_from_omp_events_async(self._root_ref(), job.job_id)
-                if recovered:
+                recovered, skipped_oversized = await _recover_text_from_omp_events_async(
+                    self._root_ref(), job.job_id
+                )
+                if oversized_after_final_text and skipped_oversized:
+                    unrecovered_oversized = True
+                    job.telemetry.final_text = ""
+                elif recovered:
                     job.telemetry.final_text = recovered
+            elif exit_code == 0 and oversized_after_final_text and not job.spool_complete:
+                unrecovered_oversized = True
+                job.telemetry.final_text = ""
 
-            if job.telemetry.final_text:
+            if job.telemetry.final_text and not unrecovered_oversized:
                 try:
                     with open_job_dir_fd(self._root_ref(), job.job_id, "omp") as dir_fd:
                         if dir_fd is None:
@@ -1058,7 +1149,13 @@ class OmpJobManager:
                     job.error = job.error or f"Warning: failed to write final.txt ({exc})"
 
             if job.state == "running":
-                if exit_code == 0 and (job.telemetry.is_terminal or bool(job.telemetry.final_text)):
+                if unrecovered_oversized:
+                    job.state = "failed"
+                    job.error = (
+                        f"Final assistant response exceeded replay limit ({MAX_REPLAY_MATCH_LINE_BYTES} bytes) "
+                        f"or spool was incomplete; inspect raw log at {job.events_path}."
+                    )
+                elif exit_code == 0 and (job.telemetry.is_terminal or bool(job.telemetry.final_text)):
                     job.state = "done"
                 elif exit_code == 3 and job.max_cost_usd is not None:
                     job.state = "cost_limit"
@@ -1084,7 +1181,7 @@ class OmpJobManager:
                 job.state = "failed"
                 job.error = f"Supervisor aborted: {exc}"
                 job.finished_at = time.time()
-                job.terminated = True
+                job.terminated = not is_group_live(pgid)
             raise
         finally:
             self._reservations.release(job.session_id)
@@ -1124,8 +1221,13 @@ class OmpJobManager:
 
         # Reconcile jobs that had not completed termination when persisted (running, or mid-cancel/stall crash)
         terminated = meta.get("terminated")
+        state = meta.get("state")
         is_unterminated = (terminated is False) or (
-            terminated is None and meta.get("state") == "running"
+            terminated is None
+            and (
+                state == "running"
+                or (state in ("cancelled", "stalled") and meta.get("finished_at") is None)
+            )
         )
         if is_unterminated:
             owner_alive = is_same_process(meta.get("owner_pid"), meta.get("owner_start_time"))
@@ -1223,10 +1325,12 @@ class OmpJobManager:
                 if progress_cb is not None and progress_cb in job.progress_callbacks:
                     job.progress_callbacks.remove(progress_cb)
             source: Path | None = None
-            if job.final_text_saved:
-                source = job.final_text_path
-            elif job.spool_complete and job.events_path.is_file():
-                source = job.events_path
+            with open_job_dir_fd(self._root_ref(), job_id, "omp") as dir_fd:
+                if dir_fd is not None:
+                    if job.final_text_saved:
+                        source = verify_artifact_path_matches_fd(dir_fd, "final.txt", job.final_text_path)
+                    elif job.spool_complete:
+                        source = verify_artifact_path_matches_fd(dir_fd, "events.jsonl", job.events_path)
             return self._format_terminal_result(job.to_meta(), job.telemetry.final_text, source)
 
         meta = self._load_job_meta(job_id)
@@ -1254,11 +1358,26 @@ class OmpJobManager:
             if dir_fd is not None:
                 final_text = read_artifact_text(dir_fd, "final.txt")
                 if final_text:
-                    source_path = job_dir / "final.txt"
+                    source_path = verify_artifact_path_matches_fd(dir_fd, "final.txt", job_dir / "final.txt")
         if not final_text:
-            final_text = await _recover_text_from_omp_events_async(self._root_ref(), job_id)
-            if final_text:
-                source_path = job_dir / "events.jsonl"
+            recovered, skipped_oversized = await _recover_text_from_omp_events_async(self._root_ref(), job_id)
+            if skipped_oversized:
+                meta = dict(meta)
+                meta["state"] = "failed"
+                meta["error"] = (
+                    meta.get("error")
+                    or f"Final assistant response exceeded replay limit ({MAX_REPLAY_MATCH_LINE_BYTES} bytes); "
+                    f"inspect raw log at {meta.get('events_path') or (job_dir / 'events.jsonl')}."
+                )
+                final_text = ""
+                source_path = None
+            elif recovered:
+                final_text = recovered
+                with open_job_dir_fd(self._root_ref(), job_id, "omp") as dir_fd:
+                    if dir_fd is not None:
+                        source_path = verify_artifact_path_matches_fd(
+                            dir_fd, "events.jsonl", job_dir / "events.jsonl"
+                        )
         return self._format_terminal_result(meta, final_text, source_path)
 
     def status(self, job_id: str | None = None) -> dict[str, Any]:
@@ -1354,6 +1473,20 @@ class OmpJobManager:
                 "terminated": False,
                 "remaining_pids": remaining,
                 "error": f"Failed to terminate verified orphaned PIDs: {remaining}",
+            }
+        if outcome in ("unverified_remaining", "pidfd_unavailable"):
+            reason = (
+                f"Verified orphaned processes exited, but unverified group members remain alive in pgid={pgid}: {remaining}; refusing automatic signals."
+                if outcome == "unverified_remaining"
+                else f"pidfd_open/pidfd_send_signal unavailable; refusing automatic signals for pgid={pgid} ({remaining})."
+            )
+            return {
+                "job_id": job_id,
+                "session_id": meta.get("session_id"),
+                "state": "orphaned_unverified",
+                "terminated": False,
+                "remaining_pids": remaining,
+                "error": reason,
             }
 
         if is_same_process(meta.get("owner_pid"), meta.get("owner_start_time")):

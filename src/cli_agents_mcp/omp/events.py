@@ -77,6 +77,62 @@ def _collect_paths_from_details(details: Any) -> tuple[bool, list[str]]:
     return saw_list, found
 
 
+def _extract_paths_from_resolve_details(details: Any) -> tuple[bool, list[str]]:
+    """Extract applied file paths from a `resolve` details payload (direct or bash-dispatched)."""
+    if not isinstance(details, dict):
+        return True, []
+    if details.get("applied") is False or details.get("action") == "discard":
+        return True, []
+    action = details.get("action")
+    if action is not None and action != "apply":
+        return True, []
+    if action is None and details.get("applied") is not True:
+        return True, []
+    found: list[str] = []
+    nested = details.get("sourceResultDetails")
+    if isinstance(nested, dict):
+        _, n_paths = _collect_paths_from_details(nested)
+        for p in n_paths:
+            if p not in found:
+                found.append(p)
+    _, top_paths = _collect_paths_from_details(details)
+    for p in top_paths:
+        if p not in found:
+            found.append(p)
+    return True, found
+
+
+def _extract_paths_from_bash_tool_commands(result: Any) -> list[str]:
+    """Extract mutated file paths from OMP bash-dispatched toolCommands (e.g. `resolve` / `ast_edit`)."""
+    if not isinstance(result, dict):
+        return []
+    details = result.get("details")
+    if not isinstance(details, dict):
+        return []
+    tool_commands = details.get("toolCommands")
+    if not isinstance(tool_commands, list):
+        return []
+    found: list[str] = []
+    for cmd in tool_commands:
+        if not isinstance(cmd, dict):
+            continue
+        if cmd.get("mode") != "execute" or cmd.get("exitCode") != 0:
+            continue
+        cmd_tool = cmd.get("tool")
+        inner = cmd.get("inner")
+        if cmd_tool == "resolve":
+            _, paths = _extract_paths_from_resolve_details(inner)
+        elif cmd_tool in FILE_MUTATING_TOOLS:
+            authoritative, result_paths = _collect_paths_from_details(inner)
+            paths = result_paths if authoritative else _extract_mutated_paths(cmd.get("args"))
+        else:
+            continue
+        for p in paths:
+            if p not in found:
+                found.append(p)
+    return found
+
+
 def _extract_paths_from_result(result: Any, *, is_resolve: bool = False) -> tuple[bool, list[str]]:
     """Extract authoritative changed file paths from structured tool results (ast_edit / resolve).
 
@@ -93,24 +149,7 @@ def _extract_paths_from_result(result: Any, *, is_resolve: bool = False) -> tupl
         return True, []
 
     if is_resolve:
-        # Only consume applied preview results from `resolve`
-        action = details.get("action")
-        if action is not None and action != "apply":
-            return True, []
-        if action is None and details.get("applied") is not True:
-            return True, []
-        found: list[str] = []
-        nested = details.get("sourceResultDetails")
-        if isinstance(nested, dict):
-            _, n_paths = _collect_paths_from_details(nested)
-            for p in n_paths:
-                if p not in found:
-                    found.append(p)
-        _, top_paths = _collect_paths_from_details(details)
-        for p in top_paths:
-            if p not in found:
-                found.append(p)
-        return True, found
+        return _extract_paths_from_resolve_details(details)
 
     return _collect_paths_from_details(details)
 
@@ -284,6 +323,10 @@ class OmpTelemetry:
                 elif tool_name == "resolve":
                     _, result_paths = _extract_paths_from_result(ev.get("result"), is_resolve=True)
                     for p in result_paths:
+                        if p not in self.touched_files:
+                            self.touched_files.append(p)
+                elif tool_name == "bash":
+                    for p in _extract_paths_from_bash_tool_commands(ev.get("result")):
                         if p not in self.touched_files:
                             self.touched_files.append(p)
             status = "err" if is_error else "ok"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import fcntl
 import json
 import os
@@ -20,6 +21,7 @@ from typing import IO, Any
 
 DEFAULT_IDLE_TIMEOUT_SEC = 600
 DEFAULT_STREAM_LIMIT = 16 * 1024 * 1024  # 16 MiB cap per parsed JSONL line
+MAX_REPLAY_MATCH_LINE_BYTES = 64 * 1024 * 1024  # 64 MiB cap per matching replay record
 STDERR_MAX_LINE_BYTES = 16 * 1024
 FINAL_TEXT_INLINE_LIMIT = 32_000
 STDERR_TAIL_LIMIT = 15
@@ -30,7 +32,7 @@ READER_EOF_GRACE_SEC = 2.0
 TERMINAL_STATES = {"done", "failed", "stalled", "cancelled", "cost_limit"}
 JOB_ENV_VAR = "CLI_AGENTS_MCP_JOB_ID"
 STATE_ENV_VAR = "CLI_AGENTS_MCP_STATE_ID"
-OVERSIZED_PREFIX_BYTES = 256
+OVERSIZED_PREFIX_BYTES = 1024
 REPLAY_PREFILTER_BYTES = 64 * 1024
 REPLAY_HEADER_SCAN_BYTES = 1024
 
@@ -199,25 +201,95 @@ def state_id_from_fd(fd: int | None) -> str | None:
         return None
 
 
-def create_private_temp_dir(prefix: str) -> tuple[Path, int]:
-    """Create an owner-only 0700 temp directory outside shared state roots and return (path, pinned_fd)."""
-    base_dir: str | None = None
-    xdg = os.environ.get("XDG_RUNTIME_DIR")
-    if xdg:
-        try:
-            st = os.lstat(xdg)
-            if (
-                stat.S_ISDIR(st.st_mode)
-                and not stat.S_ISLNK(st.st_mode)
-                and st.st_uid == os.geteuid()
-                and (stat.S_IMODE(st.st_mode) & 0o077) == 0
-            ):
-                base_dir = xdg
-        except OSError:
-            base_dir = None
+def is_safe_temp_parent_dir(path: str | Path, *, require_writable: bool = True) -> bool:
+    """Return True iff path is an absolute, non-symlink dir that is owner-only or root/owner sticky."""
+    try:
+        p = Path(path)
+        if not p.is_absolute():
+            return False
+        st = os.lstat(p)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return False
+    if require_writable and not os.access(p, os.W_OK | os.X_OK):
+        return False
+    mode = stat.S_IMODE(st.st_mode)
+    euid = os.geteuid()
+    is_owner_private = st.st_uid == euid and (mode & 0o022) == 0
+    is_sticky = bool(mode & stat.S_ISVTX) and st.st_uid in (0, euid)
+    return is_owner_private or is_sticky
 
-    raw_dir = tempfile.mkdtemp(prefix=prefix, dir=base_dir)
-    path = Path(raw_dir)
+
+def create_private_temp_dir(prefix: str) -> tuple[Path, int]:
+    """Create an owner-only 0700 temp directory inside a validated safe parent and return (path, pinned_fd)."""
+    raw_candidates: list[str] = []
+    for cand in (
+        os.environ.get("XDG_RUNTIME_DIR"),
+        os.environ.get("TMPDIR"),
+        tempfile.gettempdir(),
+        "/tmp",
+        "/var/tmp",
+    ):
+        if cand and cand not in raw_candidates:
+            raw_candidates.append(cand)
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    last_err: OSError | None = None
+    for base_dir in raw_candidates:
+        if not is_safe_temp_parent_dir(base_dir, require_writable=True):
+            continue
+        try:
+            raw_dir = tempfile.mkdtemp(prefix=prefix, dir=base_dir)
+        except OSError as exc:
+            last_err = exc
+            continue
+        path = Path(raw_dir)
+        try:
+            fd = os.open(path, flags)
+        except BaseException:
+            try:
+                os.rmdir(path)
+            except OSError:
+                pass
+            raise
+        try:
+            os.fchmod(fd, 0o700)
+        except OSError:
+            pass
+        return path, fd
+
+    raise OSError(f"No safe private temp parent directory available{f': {last_err}' if last_err else ''}")
+
+
+def open_verified_stranded_temp_dir(raw_path: str, *, expected_prefix: str) -> tuple[Path, int] | None:
+    """Strictly validate and open a stranded private 0700 temp dir for crash recovery."""
+    if not raw_path or not expected_prefix:
+        return None
+    p = Path(raw_path)
+    if not p.is_absolute() or ".." in p.parts:
+        return None
+    if not p.name.startswith(expected_prefix):
+        return None
+    if not is_safe_temp_parent_dir(p.parent, require_writable=False):
+        return None
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return None
+    euid = os.geteuid()
+    if (
+        stat.S_ISLNK(st.st_mode)
+        or not stat.S_ISDIR(st.st_mode)
+        or st.st_uid != euid
+        or stat.S_IMODE(st.st_mode) != 0o700
+    ):
+        return None
     flags = (
         os.O_RDONLY
         | getattr(os, "O_DIRECTORY", 0)
@@ -225,18 +297,26 @@ def create_private_temp_dir(prefix: str) -> tuple[Path, int]:
         | getattr(os, "O_CLOEXEC", 0)
     )
     try:
-        fd = os.open(path, flags)
-    except BaseException:
+        fd = os.open(p, flags)
+    except OSError:
+        return None
+    try:
+        fst = os.fstat(fd)
+        if (
+            (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino)
+            or not stat.S_ISDIR(fst.st_mode)
+            or fst.st_uid != euid
+            or stat.S_IMODE(fst.st_mode) != 0o700
+        ):
+            os.close(fd)
+            return None
+        return p, fd
+    except OSError:
         try:
-            os.rmdir(path)
+            os.close(fd)
         except OSError:
             pass
-        raise
-    try:
-        os.fchmod(fd, 0o700)
-    except OSError:
-        pass
-    return path, fd
+        return None
 
 
 def cleanup_private_temp_dir(path: Path | None, fd: int | None, filenames: tuple[str, ...] = ()) -> None:
@@ -354,35 +434,70 @@ def open_regular_read_fd(dir_fd: int, filename: str) -> int | None:
         return None
 
 
-def read_artifact_text(dir_fd: int, filename: str) -> str:
-    """Read UTF-8 text from a verified regular file inside dir_fd (no symlinks, no FIFO hang, no FD leak)."""
+def read_artifact_bytes(dir_fd: int, filename: str) -> bytes:
+    """Read raw bytes from a verified regular file inside dir_fd (no symlinks, no FIFO hang, no FD leak)."""
     fd = open_regular_read_fd(dir_fd, filename)
     if fd is None:
-        return ""
+        return b""
     try:
-        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
-            return f.read()
+        fobj = os.fdopen(fd, "rb")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    try:
+        with fobj:
+            return fobj.read()
     except OSError:
-        return ""
+        return b""
 
 
-def iter_matching_jsonl_fd(
-    fd: int,
+def read_artifact_text(dir_fd: int, filename: str) -> str:
+    """Read UTF-8 text from a verified regular file inside dir_fd (no symlinks, no FIFO hang, no FD leak)."""
+    raw = read_artifact_bytes(dir_fd, filename)
+    return raw.decode("utf-8", errors="replace") if raw else ""
+
+
+def verify_artifact_path_matches_fd(
+    dir_fd: int, filename: str, advertised_path: Path
+) -> Path | None:
+    """Return advertised_path iff it resolves (without final symlink) to the same regular inode as (dir_fd, filename)."""
+    try:
+        st_fd = os.lstat(filename, dir_fd=dir_fd)
+        if not stat.S_ISREG(st_fd.st_mode) or stat.S_ISLNK(st_fd.st_mode):
+            return None
+        st_adv = os.lstat(advertised_path)
+        if not stat.S_ISREG(st_adv.st_mode) or stat.S_ISLNK(st_adv.st_mode):
+            return None
+        if (st_fd.st_dev, st_fd.st_ino) != (st_adv.st_dev, st_adv.st_ino):
+            return None
+        return advertised_path
+    except OSError:
+        return None
+
+
+def iter_matching_jsonl_file(
+    fobj: IO[bytes],
     needles: tuple[bytes, ...],
     *,
-    max_line_bytes: int = DEFAULT_STREAM_LIMIT,
+    max_line_bytes: int = MAX_REPLAY_MATCH_LINE_BYTES,
+    on_oversized_match: Callable[[], None] | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Stream matching JSONL records from an open regular file fd in bounded memory.
+    """Stream matching JSONL records from an owned binary file object in bounded memory.
 
-    Lines exceeding REPLAY_PREFILTER_BYTES whose prefix lacks all needles (e.g. huge tool outputs)
-    are discarded in O(1) memory without ever buffering or JSON-decoding them.
+    Takes ownership of closing fobj via `with fobj:`. Lines exceeding REPLAY_PREFILTER_BYTES
+    whose header lacks all needles (e.g. huge tool outputs) are discarded in O(1) memory.
+    Matching lines exceeding max_line_bytes invoke on_oversized_match() and are skipped.
     """
     buf = bytearray()
     skipping = False
+    header_checked = False
     try:
-        with os.fdopen(fd, "rb") as f:
+        with fobj:
             while True:
-                chunk = f.read(65536)
+                chunk = fobj.read(65536)
                 if not chunk:
                     break
                 start = 0
@@ -392,24 +507,40 @@ def iter_matching_jsonl_fd(
                         rem = chunk[start:]
                         if not skipping:
                             if len(buf) + len(rem) > max_line_bytes:
+                                if on_oversized_match is not None:
+                                    prefix = bytes(buf[:REPLAY_HEADER_SCAN_BYTES])
+                                    if len(prefix) < REPLAY_HEADER_SCAN_BYTES:
+                                        prefix += rem[: REPLAY_HEADER_SCAN_BYTES - len(prefix)]
+                                    if any(n in prefix for n in needles):
+                                        on_oversized_match()
                                 skipping = True
                                 buf.clear()
+                                header_checked = False
                             else:
                                 buf.extend(rem)
-                                if len(buf) >= REPLAY_PREFILTER_BYTES and not any(
-                                    n in buf[:REPLAY_HEADER_SCAN_BYTES] for n in needles
-                                ):
-                                    skipping = True
-                                    buf.clear()
+                                if not header_checked and len(buf) >= REPLAY_PREFILTER_BYTES:
+                                    if not any(n in buf[:REPLAY_HEADER_SCAN_BYTES] for n in needles):
+                                        skipping = True
+                                        buf.clear()
+                                    else:
+                                        header_checked = True
                         break
                     part = chunk[start:nl]
                     start = nl + 1
                     if skipping:
                         skipping = False
+                        header_checked = False
                         buf.clear()
                         continue
                     if len(buf) + len(part) > max_line_bytes:
+                        if on_oversized_match is not None:
+                            prefix = bytes(buf[:REPLAY_HEADER_SCAN_BYTES])
+                            if len(prefix) < REPLAY_HEADER_SCAN_BYTES:
+                                prefix += part[: REPLAY_HEADER_SCAN_BYTES - len(prefix)]
+                            if any(n in prefix for n in needles):
+                                on_oversized_match()
                         buf.clear()
+                        header_checked = False
                         continue
                     buf.extend(part)
                     if any(n in buf for n in needles):
@@ -420,15 +551,40 @@ def iter_matching_jsonl_fd(
                         except json.JSONDecodeError:
                             pass
                     buf.clear()
-        if buf and not skipping and any(n in buf for n in needles):
-            try:
-                obj = json.loads(buf.decode("utf-8", errors="replace"))
-                if isinstance(obj, dict):
-                    yield obj
-            except json.JSONDecodeError:
-                pass
+                    header_checked = False
+            if buf and not skipping and any(n in buf for n in needles):
+                try:
+                    obj = json.loads(buf.decode("utf-8", errors="replace"))
+                    if isinstance(obj, dict):
+                        yield obj
+                except json.JSONDecodeError:
+                    pass
     except OSError:
         return
+
+
+def iter_matching_jsonl_fd(
+    fd: int,
+    needles: tuple[bytes, ...],
+    *,
+    max_line_bytes: int = MAX_REPLAY_MATCH_LINE_BYTES,
+    on_oversized_match: Callable[[], None] | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Transfer fd ownership into a file object and stream matching JSONL records."""
+    try:
+        fobj = os.fdopen(fd, "rb")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    yield from iter_matching_jsonl_file(
+        fobj,
+        needles,
+        max_line_bytes=max_line_bytes,
+        on_oversized_match=on_oversized_match,
+    )
 
 
 def open_artifact_append(dir_fd: int, filename: str) -> IO[bytes] | None:
@@ -589,6 +745,27 @@ def has_linux_proc() -> bool:
     return Path("/proc").is_dir()
 
 
+def supports_proc_self_fd() -> bool:
+    return Path("/proc/self/fd").is_dir()
+
+
+def _has_pidfd_support() -> bool:
+    return hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal") and has_linux_proc()
+
+
+def _pidfd_matches_pid(pidfd: int, pid: int) -> bool:
+    """Return True iff /proc/self/fdinfo/<pidfd> still reports exact live Pid:<tab><pid>."""
+    try:
+        raw = Path(f"/proc/self/fdinfo/{pidfd}").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return False
+    target = f"Pid:\t{pid}"
+    for line in raw.splitlines():
+        if line.strip() == target:
+            return True
+    return False
+
+
 def _read_linux_proc_stat(pid: int) -> tuple[str, int, int] | None:
     """Return (state, pgrp, starttime_ticks) from /proc/<pid>/stat on Linux, or None if unavailable."""
     try:
@@ -709,28 +886,47 @@ def find_verified_group_pids(
     return matched
 
 
-def is_unverified_legacy_group_live(
-    pgid: int,
-    leader_start_time: int | None,
-    launch_provenance: str | None,
-) -> bool:
-    """Return True when a live process group cannot be provenance-verified (legacy upgrade or non-Linux).
+def find_live_group_pids(pgid: int, leader_start_time: int | None = None) -> list[int]:
+    """Return live non-zombie PIDs in pgid on Linux (empty if dead or leader PID was replaced)."""
+    if pgid <= 0 or not is_pgid_alive(pgid):
+        return []
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return []
+    if leader_start_time is not None:
+        leader_stat = _read_linux_proc_stat(pgid)
+        if leader_stat is not None and leader_stat[0] not in ("Z", "X") and leader_stat[2] != leader_start_time:
+            return []
+    matched: list[int] = []
+    try:
+        for entry in proc_root.iterdir():
+            name = entry.name
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            info = _read_linux_proc_stat(pid)
+            if info is None:
+                continue
+            proc_state, pgrp, start_ticks = info
+            if proc_state in ("Z", "X") or pgrp != pgid:
+                continue
+            if leader_start_time is not None:
+                if pid == pgid and start_ticks != leader_start_time:
+                    continue
+                if pid != pgid and start_ticks < leader_start_time:
+                    continue
+            matched.append(pid)
+    except OSError:
+        return []
+    return matched
 
-    Used to block conflicting resume() without authorizing automatic termination signals.
-    """
+
+def is_group_live(pgid: int) -> bool:
+    """Return True iff pgid still has at least one live non-zombie member (fail-closed without /proc)."""
     if pgid <= 0 or not is_pgid_alive(pgid):
         return False
     if not has_linux_proc():
         return True
-    if launch_provenance == "env" and leader_start_time is not None:
-        # Modern tagged job on Linux: if find_verified_group_pids found nothing, our job is truly gone.
-        return False
-    # Legacy record without env provenance: check whether leader PID was definitely reused
-    if leader_start_time is not None:
-        leader_stat = _read_linux_proc_stat(pgid)
-        if leader_stat is not None and leader_stat[0] not in ("Z", "X") and leader_stat[2] != leader_start_time:
-            return False
-    # Check at least one non-zombie member still exists in pgid
     proc_root = Path("/proc")
     try:
         for entry in proc_root.iterdir():
@@ -738,7 +934,134 @@ def is_unverified_legacy_group_live(
                 continue
             info = _read_linux_proc_stat(int(entry.name))
             if info is not None and info[0] not in ("Z", "X") and info[1] == pgid:
-                if leader_start_time is None or info[2] >= leader_start_time:
+                return True
+    except OSError:
+        return True
+    return False
+
+
+def _open_verified_group_pidfds(
+    pgid: int,
+    leader_start_time: int | None,
+    *,
+    job_id: str,
+    state_id: str | None = None,
+) -> tuple[list[tuple[int, int]], bool]:
+    """Bind provenance-verified group members to open pidfds to eliminate PID-reuse signalling races.
+
+    Returns ([(pid, pidfd), ...], pidfd_supported). Caller MUST close every returned pidfd.
+    """
+    if pgid <= 0 or not job_id or not is_pgid_alive(pgid):
+        return [], True
+    if not _has_pidfd_support() or leader_start_time is None:
+        return [], False
+
+    leader_stat = _read_linux_proc_stat(pgid)
+    if leader_stat is not None and leader_stat[0] not in ("Z", "X") and leader_stat[2] != leader_start_time:
+        return [], True
+
+    proc_root = Path("/proc")
+    pairs: list[tuple[int, int]] = []
+    try:
+        for entry in proc_root.iterdir():
+            name = entry.name
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            info1 = _read_linux_proc_stat(pid)
+            if info1 is None:
+                continue
+            proc_state1, pgrp1, start_ticks1 = info1
+            if proc_state1 in ("Z", "X") or pgrp1 != pgid:
+                continue
+            if pid == pgid:
+                if start_ticks1 != leader_start_time:
+                    continue
+            elif start_ticks1 < leader_start_time:
+                continue
+
+            try:
+                pidfd = os.pidfd_open(pid, 0)
+            except OSError as exc:
+                if exc.errno in (errno.ENOSYS, errno.EOPNOTSUPP):
+                    for _, fd in pairs:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    return [], False
+                continue
+
+            verified = False
+            try:
+                info2 = _read_linux_proc_stat(pid)
+                if (
+                    info2 is not None
+                    and info2[0] not in ("Z", "X")
+                    and info2[1] == pgid
+                    and info2[2] == start_ticks1
+                    and _proc_has_job_marker(pid, job_id, state_id=state_id)
+                    and _pidfd_matches_pid(pidfd, pid)
+                ):
+                    verified = True
+            finally:
+                if not verified:
+                    try:
+                        os.close(pidfd)
+                    except OSError:
+                        pass
+            if verified:
+                pairs.append((pid, pidfd))
+    except OSError:
+        for _, fd in pairs:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return [], True
+    except BaseException:
+        for _, fd in pairs:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    return pairs, True
+
+
+def is_unverified_legacy_group_live(
+    pgid: int,
+    leader_start_time: int | None,
+    launch_provenance: str | None = None,
+) -> bool:
+    """Return True when any unverified live non-zombie group member remains in pgid.
+
+    Covers legacy pre-upgrade records, non-Linux hosts, AND modern jobs whose helpers stripped
+    env provenance markers. Blocks conflicting resume()/wait() without authorizing automatic signals.
+    """
+    _ = launch_provenance
+    if pgid <= 0 or not is_pgid_alive(pgid):
+        return False
+    if not has_linux_proc():
+        return True
+    if leader_start_time is not None:
+        leader_stat = _read_linux_proc_stat(pgid)
+        if leader_stat is not None and leader_stat[0] not in ("Z", "X") and leader_stat[2] != leader_start_time:
+            return False
+    proc_root = Path("/proc")
+    try:
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            info = _read_linux_proc_stat(pid)
+            if info is not None and info[0] not in ("Z", "X") and info[1] == pgid:
+                if leader_start_time is None:
+                    return True
+                if pid == pgid:
+                    if info[2] == leader_start_time:
+                        return True
+                elif info[2] >= leader_start_time:
                     return True
     except OSError:
         return True
@@ -775,48 +1098,111 @@ async def terminate_verified_orphan_group(
     state_id: str | None = None,
     grace_sec: float = 5.0,
 ) -> tuple[str, list[int]]:
-    """Terminate only PIDs proven to belong to job_id's process group.
+    """Terminate only PIDs bound to verified pidfds belonging to job_id's process group.
 
     Returns (outcome, remaining_pids) where outcome is:
-      - "already_exited": no verified live members existed
-      - "terminated": all verified live members exited
+      - "already_exited": no verified or unverified live group members existed
+      - "terminated": all verified live members exited and no unverified group members remain
       - "still_alive": verified live members survived past SIGKILL (e.g. PermissionError / D-state)
+      - "unverified_remaining": no env-verified members remain, but unverified group members are still live
+      - "pidfd_unavailable": pidfd_open/pidfd_send_signal unavailable; automatic signals withheld
     """
-    pids = find_verified_group_pids(pgid, leader_start_time, job_id=job_id, state_id=state_id)
-    if not pids:
+    if pgid <= 0 or not is_pgid_alive(pgid):
         return "already_exited", []
 
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
+    pairs, pidfd_ok = _open_verified_group_pidfds(
+        pgid, leader_start_time, job_id=job_id, state_id=state_id
+    )
+    if not pidfd_ok:
+        remaining = (
+            find_verified_group_pids(pgid, leader_start_time, job_id=job_id, state_id=state_id)
+            or find_live_group_pids(pgid, leader_start_time)
+            or ([pgid] if is_pgid_alive(pgid) else [])
+        )
+        return ("pidfd_unavailable", remaining) if remaining else ("already_exited", [])
+
+    if not pairs:
+        unverified = find_live_group_pids(pgid, leader_start_time)
+        if unverified:
+            return "unverified_remaining", unverified
+        if is_unverified_legacy_group_live(pgid, leader_start_time):
+            return "unverified_remaining", [pgid]
+        return "already_exited", []
+
+    pidfd_send_unsupported = False
+    try:
+        for _, pidfd in pairs:
+            try:
+                signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+            except OSError as exc:
+                if exc.errno in (errno.ENOSYS, errno.EOPNOTSUPP):
+                    pidfd_send_unsupported = True
+                    break
+    finally:
+        for _, pidfd in pairs:
+            try:
+                os.close(pidfd)
+            except OSError:
+                pass
+    if pidfd_send_unsupported:
+        remaining = (
+            find_verified_group_pids(pgid, leader_start_time, job_id=job_id, state_id=state_id)
+            or find_live_group_pids(pgid, leader_start_time)
+            or ([pgid] if is_pgid_alive(pgid) else [])
+        )
+        return ("pidfd_unavailable", remaining) if remaining else ("already_exited", [])
 
     deadline = time.monotonic() + max(0.0, grace_sec)
     while time.monotonic() < deadline:
         remaining = find_verified_group_pids(pgid, leader_start_time, job_id=job_id, state_id=state_id)
         if not remaining:
-            return "terminated", []
+            break
         await asyncio.sleep(min(0.1, max(0.01, deadline - time.monotonic())))
 
-    remaining = find_verified_group_pids(pgid, leader_start_time, job_id=job_id, state_id=state_id)
-    for pid in remaining:
+    kill_pairs, kill_pidfd_ok = _open_verified_group_pidfds(
+        pgid, leader_start_time, job_id=job_id, state_id=state_id
+    )
+    if not kill_pidfd_ok:
+        remaining = (
+            find_verified_group_pids(pgid, leader_start_time, job_id=job_id, state_id=state_id)
+            or find_live_group_pids(pgid, leader_start_time)
+            or ([pgid] if is_pgid_alive(pgid) else [])
+        )
+        return ("pidfd_unavailable", remaining) if remaining else ("terminated", [])
+
+    if kill_pairs:
         try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
+            for _, pidfd in kill_pairs:
+                try:
+                    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                except OSError:
+                    pass
+        finally:
+            for _, pidfd in kill_pairs:
+                try:
+                    os.close(pidfd)
+                except OSError:
+                    pass
 
-    kill_deadline = time.monotonic() + 2.0
-    while time.monotonic() < kill_deadline:
-        remaining = find_verified_group_pids(pgid, leader_start_time, job_id=job_id, state_id=state_id)
-        if not remaining:
-            return "terminated", []
-        await asyncio.sleep(0.05)
+        kill_deadline = time.monotonic() + 2.0
+        while time.monotonic() < kill_deadline:
+            remaining = find_verified_group_pids(pgid, leader_start_time, job_id=job_id, state_id=state_id)
+            if not remaining:
+                break
+            await asyncio.sleep(0.05)
 
-    remaining = find_verified_group_pids(pgid, leader_start_time, job_id=job_id, state_id=state_id)
-    if not remaining:
-        return "terminated", []
-    return "still_alive", remaining
+    remaining_verified = find_verified_group_pids(
+        pgid, leader_start_time, job_id=job_id, state_id=state_id
+    )
+    if remaining_verified:
+        return "still_alive", remaining_verified
+
+    remaining_unverified = find_live_group_pids(pgid, leader_start_time)
+    if remaining_unverified:
+        return "unverified_remaining", remaining_unverified
+    if is_unverified_legacy_group_live(pgid, leader_start_time):
+        return "unverified_remaining", [pgid]
+    return "terminated", []
 
 
 async def wait_for_leader_exit(
@@ -996,13 +1382,16 @@ async def drain_readers_after_exit(
     *,
     eof_grace_sec: float = READER_EOF_GRACE_SEC,
     kill_grace_sec: float = 1.0,
-) -> None:
-    """Drain stdout/stderr after leader exit, clean surviving group members, and close leaked pipes."""
+) -> bool:
+    """Drain stdout/stderr after leader exit, clean surviving group members, and close leaked pipes.
+
+    Returns True iff the process group has no remaining live non-zombie members.
+    """
     pending: set[asyncio.Task[Any]] = set(reader_tasks)
     if pending:
         _, pending = await asyncio.wait(pending, timeout=eof_grace_sec)
 
-    if is_pgid_alive(pgid):
+    if is_group_live(pgid):
         await terminate_pgid(pgid, proc=None, grace_sec=kill_grace_sec)
         if pending:
             _, pending = await asyncio.wait(pending, timeout=eof_grace_sec)
@@ -1012,3 +1401,9 @@ async def drain_readers_after_exit(
         for t in pending:
             t.cancel()
     await asyncio.gather(*reader_tasks, return_exceptions=True)
+
+    if is_group_live(pgid):
+        kill_deadline = time.monotonic() + 1.0
+        while time.monotonic() < kill_deadline and is_group_live(pgid):
+            await asyncio.sleep(0.05)
+    return not is_group_live(pgid)

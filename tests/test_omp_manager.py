@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
+import signal
 import stat
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -132,6 +135,20 @@ elif "MODE=OVERSIZED_THEN_FINAL" in prompt:
         "result": {{"content": [{{"type": "text", "text": "B" * 4000}}]}},
     }})
     final = "FINAL_LIVE_ANSWER_MUST_SURVIVE"
+elif "MODE=OVERSIZED_FINAL_RECOVERABLE" in prompt:
+    emit({{
+        "type": "message_end",
+        "message": {{"role": "assistant", "content": [{{"type": "text", "text": "EARLY_PROGRESS"}}]}},
+    }})
+    final = "RECOVERED_BIG:" + ("R" * 3500)
+elif "MODE=OVERSIZED_FINAL_EXCEEDS_REPLAY" in prompt:
+    emit({{
+        "type": "message_end",
+        "message": {{"role": "assistant", "content": [{{"type": "text", "text": "EARLY_PROGRESS"}}]}},
+    }})
+    final = "UNRECOVERABLE_HUGE:" + ("U" * 10000)
+elif "MODE=LONG_TEXT" in prompt:
+    final = "LONG_BODY_" + ("L" * 240)
 elif "MODE=COST_LIMIT" in prompt:
     sys.exit(3)
 elif "MODE=FAIL" in prompt:
@@ -404,8 +421,10 @@ async def test_start_resume_add_dirs_symlinks_readonly_meta_and_orphans(tmp_path
             ),
             encoding="utf-8",
         )
-        assert mgr.status(forged_id)["state"] == "failed"
-        await mgr.cancel(forged_id)
+        assert mgr.status(forged_id)["state"] == "orphaned_unverified"
+        forged_cancel = await mgr.cancel(forged_id)
+        assert forged_cancel["state"] == "orphaned_unverified"
+        assert forged_cancel["terminated"] is False
         assert unrelated.poll() is None  # Unrelated same-user process completely untouched!
 
         # Legacy pre-upgrade record (no proc_start_time / no launch_provenance) with live PGID:
@@ -748,8 +767,10 @@ async def test_round4_hardening_locks_symlink_pinned_root_orphan_resume_and_spoo
             ),
             encoding="utf-8",
         )
-        assert mgr3.status(reused_id)["state"] == "failed"
-        await mgr3.cancel(reused_id)
+        assert mgr3.status(reused_id)["state"] == "orphaned_unverified"
+        reused_cancel = await mgr3.cancel(reused_id)
+        assert reused_cancel["state"] == "orphaned_unverified"
+        assert reused_cancel["terminated"] is False
         # Unrelated descendant in reused PGID MUST still be alive!
         os.kill(child_pid, 0)
     finally:
@@ -759,3 +780,370 @@ async def test_round4_hardening_locks_symlink_pinned_root_orphan_resume_and_spoo
             pass
 
     await mgr3.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_round5_fd_cancel_pidfd_sanitized_helper_pinned_session_replay_and_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _make_fake_omp(tmp_path)
+    state = tmp_path / "r5_state"
+    mgr = OmpJobManager(state_dir=state, omp_bin=str(fake), cancel_grace_sec=0.4)
+
+    # 1. [Finding #1] Cancelling replay mid-thread must NEVER double-close ev_fd
+    ev_id = "omp-deadbeef21"
+    ev_dir = state / ev_id
+    ev_dir.mkdir(parents=True)
+    (ev_dir / "events.jsonl").write_text(
+        json.dumps({"type": "agent_end", "messages": [{"role": "assistant", "content": [{"type": "text", "text": "OK"}]}]}) + "\n",
+        encoding="utf-8",
+    )
+    worker_started = threading.Event()
+    worker_release = threading.Event()
+    worker_result: dict[str, object] = {}
+
+    def blocking_replay(fobj):
+        fd_num = fobj.fileno()
+        worker_started.set()
+        worker_release.wait(timeout=5.0)
+        # If coroutine double-closed fd_num on cancellation, fstat would fail or hit a different inode
+        st_still_open = os.fstat(fd_num)
+        worker_result["ino"] = st_still_open.st_ino
+        res = omp_manager_mod._recover_text_from_omp_events_open_file_orig(fobj)
+        worker_result["closed_after"] = fobj.closed
+        return res
+
+    monkeypatch.setattr(
+        omp_manager_mod,
+        "_recover_text_from_omp_events_open_file_orig",
+        omp_manager_mod._recover_text_from_omp_events_open_file,
+        raising=False,
+    )
+    monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", blocking_replay)
+
+    cancel_task = asyncio.create_task(
+        omp_manager_mod._recover_text_from_omp_events_async(mgr._root_ref(), ev_id)
+    )
+    while not worker_started.is_set():
+        await asyncio.sleep(0.01)
+    cancel_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancel_task
+
+    # Open an unrelated file right after cancel to ensure the worker's FD was NOT recycled!
+    sentinel_file = tmp_path / "sentinel.txt"
+    sentinel_file.write_text("unrelated", encoding="utf-8")
+    sentinel_fd = os.open(sentinel_file, os.O_RDONLY)
+    try:
+        worker_release.set()
+        for _ in range(100):
+            if "closed_after" in worker_result:
+                break
+            await asyncio.sleep(0.02)
+        assert worker_result.get("ino") == (ev_dir / "events.jsonl").stat().st_ino
+        assert worker_result.get("closed_after") is True
+        # Sentinel FD must still be intact and point to sentinel.txt
+        assert os.fstat(sentinel_fd).st_ino == sentinel_file.stat().st_ino
+    finally:
+        os.close(sentinel_fd)
+    monkeypatch.undo()
+
+    # 2. [Finding #2] Orphan cancellation uses pidfd_send_signal (never os.kill) and withholds signals if pidfd unavailable
+    pidfd_id = "omp-deadbeef22"
+    p_env = dict(os.environ)
+    p_env[JOB_ENV_VAR] = pidfd_id
+    p_env[STATE_ENV_VAR] = state_id_from_fd(mgr._state_root_fd) or ""
+    p_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        env=p_env,
+        start_new_session=True,
+    )
+    try:
+        p_start = get_proc_start_time(p_proc.pid)
+        p_dir = state / pidfd_id
+        p_dir.mkdir(parents=True)
+        (p_dir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "job_id": pidfd_id,
+                    "session_id": "pidfd-sid",
+                    "session_dir": str(p_dir / "session"),
+                    "state": "running",
+                    "terminated": False,
+                    "pid": p_proc.pid,
+                    "proc_start_time": p_start,
+                    "launch_provenance": "env",
+                    "owner_pid": 99999999,
+                    "owner_start_time": 1,
+                    "cwd": str(tmp_path),
+                    "telemetry": {},
+                    "events_path": str(p_dir / "events.jsonl"),
+                    "final_text_path": str(p_dir / "final.txt"),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # (2a) When pidfd_open raises ENOSYS, withhold signals completely (never fall back to os.kill)
+        def fake_enosys(*args, **kwargs):
+            raise OSError(errno.ENOSYS, "Function not implemented")
+
+        monkeypatch.setattr(os, "pidfd_open", fake_enosys)
+        unavail_res = await mgr.cancel(pidfd_id)
+        assert unavail_res["state"] == "orphaned_unverified"
+        assert unavail_res["terminated"] is False
+        assert p_proc.poll() is None  # Still alive — zero signals sent!
+        monkeypatch.undo()
+
+        # (2b) When pidfd is available, signalling goes strictly through signal.pidfd_send_signal (never os.kill)
+        sent_signals: list[int] = []
+        real_pidfd_send = signal.pidfd_send_signal
+
+        def spy_pidfd_send(pidfd: int, sig: int) -> None:
+            sent_signals.append(sig)
+            return real_pidfd_send(pidfd, sig)
+
+        def forbid_os_kill(pid: int, sig: int) -> None:
+            if sig != 0:
+                raise AssertionError(f"racy os.kill({pid}, {sig}) must not be called")
+
+        monkeypatch.setattr(signal, "pidfd_send_signal", spy_pidfd_send)
+        monkeypatch.setattr(os, "kill", forbid_os_kill)
+        ok_cancel = await mgr.cancel(pidfd_id)
+        assert ok_cancel["state"] == "cancelled"
+        assert ok_cancel["terminated"] is True
+        assert signal.SIGTERM in sent_signals
+        p_proc.wait(timeout=3.0)
+        monkeypatch.undo()
+    finally:
+        if p_proc.poll() is None:
+            p_proc.kill()
+            p_proc.wait()
+
+    # 3. [Finding #3a] Verified parent + sanitized-env helper in same pgid:
+    #    cancel() kills verified parent via pidfd, sees helper remaining -> orphaned_unverified (NOT cancelled/terminated=True)
+    san_id = "omp-deadbeef23"
+    san_env = dict(os.environ)
+    san_env[JOB_ENV_VAR] = san_id
+    san_env[STATE_ENV_VAR] = state_id_from_fd(mgr._state_root_fd) or ""
+    san_parent = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import os, subprocess, sys, time; "
+                "clean = {k: v for k, v in os.environ.items() if not k.startswith('CLI_AGENTS_MCP_')}; "
+                "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], env=clean); "
+                "print(c.pid, flush=True); "
+                "time.sleep(30)"
+            ),
+        ],
+        stdout=subprocess.PIPE,
+        env=san_env,
+        start_new_session=True,
+    )
+    helper_pid = int(san_parent.stdout.readline().decode().strip())
+    try:
+        san_start = get_proc_start_time(san_parent.pid)
+        san_dir = state / san_id
+        (san_dir / "session").mkdir(parents=True)
+        (san_dir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "job_id": san_id,
+                    "session_id": "san-sid",
+                    "session_dir": str(san_dir / "session"),
+                    "state": "running",
+                    "terminated": False,
+                    "pid": san_parent.pid,
+                    "proc_start_time": san_start,
+                    "launch_provenance": "env",
+                    "owner_pid": 99999999,
+                    "owner_start_time": 1,
+                    "cwd": str(tmp_path),
+                    "telemetry": {},
+                    "events_path": str(san_dir / "events.jsonl"),
+                    "final_text_path": str(san_dir / "final.txt"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert mgr.status(san_id)["state"] == "orphaned"
+        san_cancel = await mgr.cancel(san_id)
+        san_parent.wait(timeout=3.0)
+        assert san_cancel["state"] == "orphaned_unverified"
+        assert san_cancel["terminated"] is False
+        assert helper_pid in san_cancel["remaining_pids"]
+        # meta.json MUST remain terminated=False (not overwritten to cancelled!)
+        assert json.loads((san_dir / "meta.json").read_text())["terminated"] is False
+        # Helper process MUST still be alive (never signalled!)
+        os.kill(helper_pid, 0)
+        # Subsequent status/wait/resume all stay blocked as orphaned_unverified
+        assert mgr.status(san_id)["state"] == "orphaned_unverified"
+        with pytest.raises(RuntimeError, match="legacy/unverified"):
+            await mgr.wait(san_id)
+        with pytest.raises(ValueError, match="orphaned_unverified"):
+            await mgr.resume(job_id=san_id, mode="restore")
+    finally:
+        if san_parent.poll() is None:
+            san_parent.kill()
+            san_parent.wait()
+        try:
+            os.kill(helper_pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    # 4. [Finding #3b] Live job with surviving descendant sets terminated=False and is NOT evicted
+    monkeypatch.setattr(omp_manager_mod, "MAX_CACHED_TERMINAL_JOBS", 1)
+    real_drain = omp_manager_mod.drain_readers_after_exit
+
+    async def fake_drain_surviving(*args, **kwargs) -> bool:
+        await real_drain(*args, **kwargs)
+        return False
+
+    monkeypatch.setattr(omp_manager_mod, "drain_readers_after_exit", fake_drain_surviving)
+    dstate_job = await mgr.start(prompt="surviving child sim", cwd=str(tmp_path))
+    await mgr.wait(dstate_job["job_id"])
+    assert mgr._jobs[dstate_job["job_id"]].terminated is False
+    assert json.loads((state / dstate_job["job_id"] / "meta.json").read_text())["terminated"] is False
+    monkeypatch.setattr(omp_manager_mod, "drain_readers_after_exit", real_drain)
+    for i in range(3):
+        j = await mgr.start(prompt=f"normal {i}", cwd=str(tmp_path))
+        await mgr.wait(j["job_id"])
+    assert dstate_job["job_id"] in mgr._jobs
+    monkeypatch.undo()
+
+    # 5. [Finding #5] Replay recovers matching final record > live limit (<= replay cap),
+    #    and explicitly fails (never returning earlier progress as done) if > replay cap
+    monkeypatch.setattr(omp_manager_mod, "DEFAULT_STREAM_LIMIT", 2048)
+    monkeypatch.setattr(omp_manager_mod, "MAX_REPLAY_MATCH_LINE_BYTES", 8192)
+    rec = await mgr.start(prompt="MODE=OVERSIZED_FINAL_RECOVERABLE", cwd=str(tmp_path))
+    rec_res = await mgr.wait(rec["job_id"])
+    assert rec_res["state"] == "done"
+    assert rec_res["final_text"].startswith("RECOVERED_BIG:")
+    assert len(rec_res["final_text"]) > 3500
+
+    too_big = await mgr.start(prompt="MODE=OVERSIZED_FINAL_EXCEEDS_REPLAY", cwd=str(tmp_path))
+    big_res = await mgr.wait(too_big["job_id"])
+    assert big_res["state"] == "failed"
+    assert big_res["final_text"] != "EARLY_PROGRESS"
+    assert "events.jsonl" in (big_res.get("error") or "")
+    monkeypatch.undo()
+
+    # 6. [Finding #9] Legacy cancelled/stalled without finished_at caught as orphaned_unverified
+    leg_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    try:
+        for suffix, st_name in (("24", "cancelled"), ("25", "stalled")):
+            lid = f"omp-deadbeef{suffix}"
+            ldir = state / lid
+            (ldir / "session").mkdir(parents=True)
+            (ldir / "meta.json").write_text(
+                json.dumps(
+                    {
+                        "job_id": lid,
+                        "session_id": f"leg-{suffix}",
+                        "session_dir": str(ldir / "session"),
+                        "state": st_name,
+                        "pid": leg_proc.pid,
+                        "owner_pid": 99999999,
+                        "cwd": str(tmp_path),
+                        "telemetry": {},
+                        "events_path": str(ldir / "events.jsonl"),
+                        "final_text_path": str(ldir / "final.txt"),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            assert mgr.status(lid)["state"] == "orphaned_unverified"
+            with pytest.raises(RuntimeError, match="legacy/unverified"):
+                await mgr.wait(lid)
+            c_res = await mgr.cancel(lid)
+            assert c_res["state"] == "orphaned_unverified"
+            assert c_res["terminated"] is False
+            assert leg_proc.poll() is None
+
+        # Completed legacy cancelled WITH finished_at stays cancelled
+        done_leg_id = "omp-deadbeef26"
+        done_leg_dir = state / done_leg_id
+        done_leg_dir.mkdir(parents=True)
+        (done_leg_dir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "job_id": done_leg_id,
+                    "session_id": "leg-done",
+                    "session_dir": str(done_leg_dir / "session"),
+                    "state": "cancelled",
+                    "finished_at": 1700000000.0,
+                    "pid": leg_proc.pid,
+                    "owner_pid": 99999999,
+                    "cwd": str(tmp_path),
+                    "telemetry": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert mgr.status(done_leg_id)["state"] == "cancelled"
+    finally:
+        leg_proc.kill()
+        leg_proc.wait()
+
+    await mgr.shutdown()
+
+    # 7. [Findings #4 & #8] Pinned --session-dir via /proc/self/fd works across state_dir replacement
+    #    AND replaced state_dir returns full untruncated final_text inline when path mismatches
+    monkeypatch.setattr(omp_manager_mod, "FINAL_TEXT_INLINE_LIMIT", 64)
+    pin_root = tmp_path / "pin_state"
+    pin_mgr = OmpJobManager(state_dir=pin_root, omp_bin=str(fake), cancel_grace_sec=0.3)
+    fds_before = len(os.listdir("/proc/self/fd"))
+    first = await pin_mgr.start(prompt="MODE=LONG_TEXT", cwd=str(tmp_path))
+    first_res = await pin_mgr.wait(first["job_id"])
+    assert first_res["state"] == "done"
+    assert first_res.get("final_text_truncated") is True
+    assert first_res.get("final_text_path") == str(pin_root / first["job_id"] / "final.txt")
+    # Meta stores logical session_dir (not /proc/self/fd/...)
+    first_meta = json.loads((pin_root / first["job_id"] / "meta.json").read_text())
+    assert first_meta["session_dir"] == str(pin_root / first["job_id"] / "session")
+    # Session file written into pinned session dir
+    orig_sess_files = list((pin_root / first["job_id"] / "session").glob("*.jsonl"))
+    assert len(orig_sess_files) == 1
+    assert "/proc/self/fd/" in orig_sess_files[0].read_text()
+
+    # Swap state_dir -> decoy symlink
+    moved_root = tmp_path / "pin_moved"
+    decoy_root = tmp_path / "pin_decoy"
+    (decoy_root / first["job_id"] / "session").mkdir(parents=True)
+    (decoy_root / first["job_id"] / "final.txt").write_text("DECOY_FINAL", encoding="utf-8")
+    pin_root.rename(moved_root)
+    pin_root.symlink_to(decoy_root)
+
+    # Finding #8: In-memory wait() AND disk wait() detect path mismatch and return FULL untruncated text inline!
+    mem_res = await pin_mgr.wait(first["job_id"])
+    assert mem_res["final_text"].startswith("LONG_BODY_")
+    assert len(mem_res["final_text"]) == len("LONG_BODY_") + 240
+    assert "final_text_truncated" not in mem_res
+    assert "final_text_path" not in mem_res
+
+    pin_mgr._jobs.pop(first["job_id"], None)
+    disk_res = await pin_mgr.wait(first["job_id"])
+    assert disk_res["final_text"].startswith("LONG_BODY_")
+    assert len(disk_res["final_text"]) == len("LONG_BODY_") + 240
+    assert "final_text_truncated" not in disk_res
+    assert "final_text_path" not in disk_res
+
+    # Finding #4: resume() and start() after state_dir swap still write session files into moved_root, NEVER decoy!
+    resumed = await pin_mgr.resume(job_id=first["job_id"], mode="continue", prompt="after swap")
+    resumed_res = await pin_mgr.wait(resumed["job_id"])
+    assert resumed_res["state"] == "done"
+    assert list((decoy_root / first["job_id"] / "session").iterdir()) == []
+    assert "after swap" in list((moved_root / first["job_id"] / "session").glob("*.jsonl"))[0].read_text()
+
+    started2 = await pin_mgr.start(prompt="new after swap", cwd=str(tmp_path))
+    s2_res = await pin_mgr.wait(started2["job_id"])
+    assert s2_res["state"] == "done"
+    assert not (decoy_root / started2["job_id"]).exists()
+    assert len(list((moved_root / started2["job_id"] / "session").glob("*.jsonl"))) == 1
+
+    # No session_fd leaked in parent
+    fds_after = len(os.listdir("/proc/self/fd"))
+    assert fds_after - fds_before <= 2
+    await pin_mgr.shutdown()

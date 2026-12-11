@@ -8,13 +8,22 @@ import os
 import stat
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
 
 from cli_agents_mcp.codex import manager as codex_manager_mod
-from cli_agents_mcp.codex.manager import CodexJobManager
-from cli_agents_mcp.runtime import JOB_ENV_VAR, STATE_ENV_VAR, get_proc_start_time, state_id_from_fd
+from cli_agents_mcp.codex.manager import CodexJobManager, _choose_codex_final_text
+from cli_agents_mcp.runtime import (
+    JOB_ENV_VAR,
+    STATE_ENV_VAR,
+    cleanup_private_temp_dir,
+    create_private_temp_dir,
+    get_proc_start_time,
+    is_safe_temp_parent_dir,
+    state_id_from_fd,
+)
 
 
 def _make_fake_codex(tmp_path: Path) -> Path:
@@ -74,6 +83,29 @@ elif "MODE=PARTIAL_LAST_MSG" in prompt:
     if out_file:
         Path(out_file).write_text("COMPLETE_STREAMED", encoding="utf-8")
     sys.exit(0)
+elif "MODE=PARTIAL_UTF8_LAST_MSG" in prompt:
+    final = "answer 世界"
+    emit({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": final}}}})
+    emit({{"type": "turn.completed", "usage": {{"input_tokens": 100, "output_tokens": 20}}}})
+    if out_file:
+        # Cut mid-UTF-8 multibyte sequence ("世" = e4 b8 96 -> truncated to e4 b8)
+        Path(out_file).write_bytes(b"answer \\xe4\\xb8")
+    sys.exit(0)
+elif "MODE=OVERSIZED_FINAL_RECOVERABLE" in prompt:
+    emit({{"type": "item.completed", "item": {{"id": "m0", "type": "agent_message", "text": "EARLY_PROGRESS"}}}})
+    final = "CODEX_RECOVERED_BIG:" + ("R" * 3500)
+    emit({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": final}}}})
+    emit({{"type": "turn.completed", "usage": {{"input_tokens": 100, "output_tokens": 20}}}})
+    # Intentionally skip -o write so recovery MUST come from events.jsonl replay
+    sys.exit(0)
+elif "MODE=OVERSIZED_FINAL_EXCEEDS_REPLAY" in prompt:
+    emit({{"type": "item.completed", "item": {{"id": "m0", "type": "agent_message", "text": "EARLY_PROGRESS"}}}})
+    final = "CODEX_UNRECOVERABLE:" + ("U" * 10000)
+    emit({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": final}}}})
+    emit({{"type": "turn.completed", "usage": {{"input_tokens": 100, "output_tokens": 20}}}})
+    sys.exit(0)
+elif "MODE=LONG_TEXT" in prompt:
+    final = "CODEX_LONG_" + ("C" * 240)
 elif is_review:
     final = "REVIEW_OK|ARGV:" + " ".join(args) + "|PROMPT:" + prompt
 elif is_resume:
@@ -425,3 +457,287 @@ async def test_codex_round4_private_output_partial_prefix_events_fallback_and_or
     assert "EXEC_OK:keep codex answer" in (await mgr.wait(unsaved["job_id"]))["final_text"]
 
     await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_codex_round5_utf8_temp_parent_stranded_recovery_replay_truncation_and_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _make_fake_codex(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    state = tmp_path / "r5_codex_state"
+    mgr = CodexJobManager(state_dir=state, codex_bin=str(fake), cancel_grace_sec=0.3)
+
+    # 1. [Finding #6] Partial UTF-8 multibyte write in last_message.txt must NOT override complete streamed answer
+    assert _choose_codex_final_text(b"answer \xe4\xb8", "answer 世界") == ("answer 世界", False)
+    assert _choose_codex_final_text(b"answer \xe4\xb8", "") == ("answer \ufffd", True)
+
+    utf8_job = await mgr.start(prompt="MODE=PARTIAL_UTF8_LAST_MSG", cwd=str(repo))
+    utf8_res = await mgr.wait(utf8_job["job_id"])
+    assert utf8_res["state"] == "done"
+    assert utf8_res["final_text"] == "answer 世界"
+
+    # 2. [Finding #7a] Unsafe group-writable non-sticky TMPDIR and symlink TMPDIR are rejected
+    unsafe_group = tmp_path / "unsafe_group_tmp"
+    unsafe_group.mkdir()
+    os.chmod(unsafe_group, 0o770)
+    assert is_safe_temp_parent_dir(unsafe_group) is False
+
+    symlink_tmp = tmp_path / "symlink_tmp"
+    safe_target = tmp_path / "safe_target"
+    safe_target.mkdir()
+    os.chmod(safe_target, 0o700)
+    symlink_tmp.symlink_to(safe_target)
+    assert is_safe_temp_parent_dir(symlink_tmp) is False
+    assert is_safe_temp_parent_dir(safe_target) is True
+
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.setenv("TMPDIR", str(unsafe_group))
+    created_path, created_fd = create_private_temp_dir("cli-agents-test-")
+    try:
+        assert created_path.parent != unsafe_group
+        assert stat.S_IMODE(created_path.stat().st_mode) == 0o700
+    finally:
+        cleanup_private_temp_dir(created_path, created_fd)
+    monkeypatch.undo()
+
+    # 3. [Finding #7b] Crash recovery reads stranded out_tmp_dir/last_message.txt and cleans it up;
+    #    rejects forged/unsafe out_tmp_dir paths!
+    # Also verify normal job records out_tmp_dir while running and clears it once done
+    stall_job = await mgr.start(prompt="MODE=STALL", cwd=str(repo), idle_timeout_sec=60)
+    running_meta = json.loads((state / stall_job["job_id"] / "meta.json").read_text())
+    assert isinstance(running_meta.get("out_tmp_dir"), str)
+    assert Path(running_meta["out_tmp_dir"]).name.startswith(f"cli-agents-{stall_job['job_id']}-")
+    await mgr.cancel(stall_job["job_id"])
+    done_meta = json.loads((state / stall_job["job_id"] / "meta.json").read_text())
+    assert done_meta.get("out_tmp_dir") is None
+
+    # Genuine stranded temp dir inside safe owner-only parent
+    stranded_id = "codex-deadbeef31"
+    stranded_tmp = safe_target / f"cli-agents-{stranded_id}-abc123"
+    stranded_tmp.mkdir(mode=0o700)
+    os.chmod(stranded_tmp, 0o700)
+    (stranded_tmp / "last_message.txt").write_text("RECOVERED_FROM_STRANDED_TMP", encoding="utf-8")
+    stranded_job_dir = state / stranded_id
+    stranded_job_dir.mkdir(parents=True)
+    (stranded_job_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "job_id": stranded_id,
+                "thread_id": "tid-stranded",
+                "kind": "exec",
+                "state": "running",
+                "terminated": False,
+                "pid": 99999999,
+                "proc_start_time": 1,
+                "launch_provenance": "env",
+                "owner_pid": 99999999,
+                "owner_start_time": 1,
+                "cwd": str(repo),
+                "sandbox": "workspace-write",
+                "out_tmp_dir": str(stranded_tmp),
+                "telemetry": {},
+                "events_path": str(stranded_job_dir / "events.jsonl"),
+                "final_text_path": str(stranded_job_dir / "final.txt"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    stranded_res = await mgr.wait(stranded_id)
+    assert stranded_res["state"] == "failed"
+    assert stranded_res["final_text"] == "RECOVERED_FROM_STRANDED_TMP"
+    assert not stranded_tmp.exists()
+
+    # Hostile out_tmp_dir (wrong prefix, group-writable parent, 0755 mode, or symlink) MUST be rejected & untouched
+    for idx, (hostile_dir, mode_bits, make_sym) in enumerate(
+        [
+            (safe_target / "wrong-prefix-dir", 0o700, False),
+            (unsafe_group / "cli-agents-codex-deadbeef33-x", 0o700, False),
+            (safe_target / "cli-agents-codex-deadbeef34-x", 0o755, False),
+            (safe_target / "cli-agents-codex-deadbeef35-sym", 0o700, True),
+        ],
+        start=32,
+    ):
+        hid = f"codex-deadbeef{idx}"
+        if make_sym:
+            sym_real = tmp_path / f"real_secret_{idx}"
+            sym_real.mkdir(mode=0o700)
+            (sym_real / "last_message.txt").write_text("SECRET_DO_NOT_READ", encoding="utf-8")
+            hostile_dir.symlink_to(sym_real)
+        else:
+            hostile_dir.mkdir(mode=mode_bits)
+            os.chmod(hostile_dir, mode_bits)
+            (hostile_dir / "last_message.txt").write_text("SECRET_DO_NOT_READ", encoding="utf-8")
+        h_job_dir = state / hid
+        h_job_dir.mkdir(parents=True)
+        (h_job_dir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "job_id": hid,
+                    "thread_id": f"tid-h-{idx}",
+                    "kind": "exec",
+                    "state": "running",
+                    "terminated": False,
+                    "pid": 99999999,
+                    "proc_start_time": 1,
+                    "launch_provenance": "env",
+                    "owner_pid": 99999999,
+                    "owner_start_time": 1,
+                    "cwd": str(repo),
+                    "sandbox": "workspace-write",
+                    "out_tmp_dir": str(hostile_dir),
+                    "telemetry": {},
+                    "events_path": str(h_job_dir / "events.jsonl"),
+                    "final_text_path": str(h_job_dir / "final.txt"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        h_res = await mgr.wait(hid)
+        assert "SECRET_DO_NOT_READ" not in h_res["final_text"]
+        assert hostile_dir.exists() or hostile_dir.is_symlink()
+
+    # 4. [Finding #1] Cancelling Codex replay mid-thread does NOT double-close ev_fd
+    c_ev_id = "codex-deadbeef36"
+    c_ev_dir = state / c_ev_id
+    c_ev_dir.mkdir(parents=True)
+    (c_ev_dir / "events.jsonl").write_text(
+        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "CODEX_EV_OK"}}) + "\n",
+        encoding="utf-8",
+    )
+    w_started = threading.Event()
+    w_release = threading.Event()
+    w_info: dict[str, object] = {}
+    orig_codex_replay = codex_manager_mod._recover_text_from_codex_events_open_file
+
+    def blocking_codex_replay(fobj):
+        fd_num = fobj.fileno()
+        w_started.set()
+        w_release.wait(timeout=5.0)
+        w_info["ino"] = os.fstat(fd_num).st_ino
+        out = orig_codex_replay(fobj)
+        w_info["closed"] = fobj.closed
+        return out
+
+    monkeypatch.setattr(codex_manager_mod, "_recover_text_from_codex_events_open_file", blocking_codex_replay)
+    c_task = asyncio.create_task(
+        codex_manager_mod._recover_text_from_codex_events_async(mgr._root_ref(), c_ev_id)
+    )
+    while not w_started.is_set():
+        await asyncio.sleep(0.01)
+    c_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await c_task
+    w_release.set()
+    for _ in range(100):
+        if "closed" in w_info:
+            break
+        await asyncio.sleep(0.02)
+    assert w_info.get("ino") == (c_ev_dir / "events.jsonl").stat().st_ino
+    assert w_info.get("closed") is True
+    monkeypatch.undo()
+
+    # 5. [Finding #5] Oversized matching replay recovers > live limit (<= replay cap) and fails explicitly if > replay cap
+    monkeypatch.setattr(codex_manager_mod, "DEFAULT_STREAM_LIMIT", 2048)
+    monkeypatch.setattr(codex_manager_mod, "MAX_REPLAY_MATCH_LINE_BYTES", 8192)
+    c_rec = await mgr.start(prompt="MODE=OVERSIZED_FINAL_RECOVERABLE", cwd=str(repo))
+    c_rec_res = await mgr.wait(c_rec["job_id"])
+    assert c_rec_res["state"] == "done"
+    assert c_rec_res["final_text"].startswith("CODEX_RECOVERED_BIG:")
+
+    c_big = await mgr.start(prompt="MODE=OVERSIZED_FINAL_EXCEEDS_REPLAY", cwd=str(repo))
+    c_big_res = await mgr.wait(c_big["job_id"])
+    assert c_big_res["state"] == "failed"
+    assert c_big_res["final_text"] != "EARLY_PROGRESS"
+    assert "events.jsonl" in (c_big_res.get("error") or "")
+    monkeypatch.undo()
+
+    # 6. [Finding #3b] Live job with surviving descendant sets terminated=False and is NOT evicted
+    monkeypatch.setattr(codex_manager_mod, "MAX_CACHED_TERMINAL_JOBS", 1)
+    real_drain = codex_manager_mod.drain_readers_after_exit
+
+    async def fake_drain_false(*args, **kwargs) -> bool:
+        await real_drain(*args, **kwargs)
+        return False
+
+    monkeypatch.setattr(codex_manager_mod, "drain_readers_after_exit", fake_drain_false)
+    surv = await mgr.start(prompt="surviving descendant", cwd=str(repo))
+    await mgr.wait(surv["job_id"])
+    assert mgr._jobs[surv["job_id"]].terminated is False
+    assert json.loads((state / surv["job_id"] / "meta.json").read_text())["terminated"] is False
+    monkeypatch.setattr(codex_manager_mod, "drain_readers_after_exit", real_drain)
+    for i in range(3):
+        j = await mgr.start(prompt=f"c_roll {i}", cwd=str(repo))
+        await mgr.wait(j["job_id"])
+    assert surv["job_id"] in mgr._jobs
+    monkeypatch.undo()
+
+    # 7. [Finding #9] Legacy cancelled/stalled without finished_at -> orphaned_unverified
+    leg_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    try:
+        for suffix, st_name in (("37", "cancelled"), ("38", "stalled")):
+            lid = f"codex-deadbeef{suffix}"
+            ldir = state / lid
+            ldir.mkdir(parents=True)
+            (ldir / "meta.json").write_text(
+                json.dumps(
+                    {
+                        "job_id": lid,
+                        "thread_id": f"tid-leg-{suffix}",
+                        "kind": "exec",
+                        "state": st_name,
+                        "pid": leg_proc.pid,
+                        "owner_pid": 99999999,
+                        "cwd": str(repo),
+                        "sandbox": "read-only",
+                        "telemetry": {},
+                        "events_path": str(ldir / "events.jsonl"),
+                        "final_text_path": str(ldir / "final.txt"),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            assert mgr.status(lid)["state"] == "orphaned_unverified"
+            with pytest.raises(RuntimeError, match="legacy/unverified"):
+                await mgr.wait(lid)
+            c_res = await mgr.cancel(lid)
+            assert c_res["state"] == "orphaned_unverified"
+            assert c_res["terminated"] is False
+            assert leg_proc.poll() is None
+    finally:
+        leg_proc.kill()
+        leg_proc.wait()
+
+    await mgr.shutdown()
+
+    # 8. [Finding #8] Replaced state_dir returns FULL untruncated final_text inline (in-memory & disk wait)
+    monkeypatch.setattr(codex_manager_mod, "FINAL_TEXT_INLINE_LIMIT", 64)
+    pin_state = tmp_path / "codex_pin_state"
+    pin_mgr = CodexJobManager(state_dir=pin_state, codex_bin=str(fake), cancel_grace_sec=0.3)
+    long_job = await pin_mgr.start(prompt="MODE=LONG_TEXT", cwd=str(repo))
+    long_res = await pin_mgr.wait(long_job["job_id"])
+    assert long_res["state"] == "done"
+    assert long_res.get("final_text_truncated") is True
+    assert long_res.get("final_text_path") == str(pin_state / long_job["job_id"] / "final.txt")
+
+    moved = tmp_path / "codex_pin_moved"
+    decoy = tmp_path / "codex_pin_decoy"
+    (decoy / long_job["job_id"]).mkdir(parents=True)
+    (decoy / long_job["job_id"] / "final.txt").write_text("DECOY_CODEX", encoding="utf-8")
+    pin_state.rename(moved)
+    pin_state.symlink_to(decoy)
+
+    mem_res = await pin_mgr.wait(long_job["job_id"])
+    assert mem_res["final_text"].startswith("CODEX_LONG_")
+    assert len(mem_res["final_text"]) == len("CODEX_LONG_") + 240
+    assert "final_text_truncated" not in mem_res
+    assert "final_text_path" not in mem_res
+
+    pin_mgr._jobs.pop(long_job["job_id"], None)
+    disk_res = await pin_mgr.wait(long_job["job_id"])
+    assert disk_res["final_text"].startswith("CODEX_LONG_")
+    assert len(disk_res["final_text"]) == len("CODEX_LONG_") + 240
+    assert "final_text_truncated" not in disk_res
+    assert "final_text_path" not in disk_res
+    await pin_mgr.shutdown()
