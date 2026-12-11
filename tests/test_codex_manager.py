@@ -172,9 +172,9 @@ async def test_codex_start_review_resume_profile_schema_and_security(tmp_path: P
     assert "exec -p ci-prof resume" in resumed_res["final_text"]
     assert "tid-new-1" in resumed_res["final_text"]
 
-    # 3. Simultaneous concurrent resumes on same thread_id: strictly 1 succeeds, 1 raises ValueError
+    # 3. Simultaneous concurrent resumes (same manager AND cross-manager sharing state_dir)
     r1, r2 = await asyncio.gather(
-        mgr.resume(job_id=started["job_id"], prompt="first follow"),
+        mgr.resume(job_id=started["job_id"], prompt="MODE=STALL", idle_timeout_sec=60),
         mgr.resume(job_id=started["job_id"], prompt="second follow"),
         return_exceptions=True,
     )
@@ -182,7 +182,12 @@ async def test_codex_start_review_resume_profile_schema_and_security(tmp_path: P
     errors = [r for r in (r1, r2) if isinstance(r, ValueError)]
     assert len(successes) == 1
     assert len(errors) == 1
-    await mgr.wait(successes[0]["job_id"])
+
+    mgr2 = CodexJobManager(state_dir=tmp_path / "state", codex_bin=str(fake))
+    with pytest.raises(ValueError, match="already has an active job"):
+        await mgr2.resume(job_id=started["job_id"], prompt="cross-server")
+    await mgr.cancel(successes[0]["job_id"])
+    await mgr2.shutdown()
 
     # 3b. Slow progress callback does not lose final output
     slow = await mgr.start(prompt="slow check", cwd=str(repo))

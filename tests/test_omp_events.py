@@ -203,3 +203,38 @@ def test_ast_edit_paths_and_nonterminal_agent_end() -> None:
     assert label == "agent_end (waiting_async)"
     assert tel.phase == "waiting_async"
     assert tel.is_terminal is False
+
+
+def test_ast_edit_noop_and_unapplied_preview_not_recorded() -> None:
+    tel = OmpTelemetry()
+    # Explicit empty files=[] must NOT fall back to input glob args
+    tel.apply_event(
+        {"type": "tool_execution_start", "toolCallId": "n1", "toolName": "ast_edit", "args": {"paths": ["src/**/*.py"]}},
+        1.0,
+        0.0,
+    )
+    tel.apply_event(
+        {"type": "tool_execution_end", "toolCallId": "n1", "toolName": "ast_edit", "isError": False, "result": {"details": {"files": []}}},
+        1.5,
+        0.0,
+    )
+    assert tel.touched_files == []
+
+    # applied=False dry-run preview must NOT record proposed files
+    tel.apply_event(
+        {"type": "tool_execution_start", "toolCallId": "n2", "toolName": "ast_edit", "args": {"paths": ["src/x.py"]}},
+        2.0,
+        0.0,
+    )
+    tel.apply_event(
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "n2",
+            "toolName": "ast_edit",
+            "isError": False,
+            "result": {"details": {"applied": False, "files": ["src/x.py"]}},
+        },
+        2.5,
+        0.0,
+    )
+    assert tel.touched_files == []

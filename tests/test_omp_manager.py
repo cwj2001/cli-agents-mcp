@@ -13,7 +13,13 @@ from pathlib import Path
 import pytest
 
 from cli_agents_mcp.omp.manager import OmpJobManager
-from cli_agents_mcp.runtime import binary_bin_dirs, build_child_env, is_pgid_alive, resolve_binary
+from cli_agents_mcp.runtime import (
+    binary_bin_dirs,
+    build_child_env,
+    get_proc_start_time,
+    is_pgid_alive,
+    resolve_binary,
+)
 
 
 def _make_fake_omp(tmp_path: Path, name: str = "fake_omp.py") -> Path:
@@ -299,12 +305,14 @@ async def test_start_resume_add_dirs_symlinks_readonly_meta_and_orphans(tmp_path
     assert crash_res["final_text"] == "RECOVERED_FROM_LOG"
     assert json.loads(crash_meta.read_text(encoding="utf-8"))["state"] == "running"
 
-    # Orphaned child (dead owner_pid, alive child pid) is reported as orphaned and cancel() kills it
+    # Orphaned child (dead owner_pid, verified alive child pid) is reported as orphaned,
+    # cancel() kills it AND durably persists state="cancelled".
     orphan_proc = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(30)"],
         start_new_session=True,
     )
     try:
+        orphan_start = get_proc_start_time(orphan_proc.pid)
         orph_id = "omp-deadbeef04"
         orph_dir = existing_root / orph_id
         orph_dir.mkdir(parents=True)
@@ -314,9 +322,12 @@ async def test_start_resume_add_dirs_symlinks_readonly_meta_and_orphans(tmp_path
                     "job_id": orph_id,
                     "session_id": "orph-sid",
                     "session_dir": str(orph_dir / "session"),
-                    "state": "running",
+                    "state": "cancelled",  # even mid-termination crash (terminated=False) is caught!
+                    "terminated": False,
                     "pid": orphan_proc.pid,
+                    "proc_start_time": orphan_start,
                     "owner_pid": 99999999,
+                    "owner_start_time": 1,
                     "cwd": str(tmp_path),
                     "telemetry": {},
                     "events_path": str(orph_dir / "events.jsonl"),
@@ -331,10 +342,62 @@ async def test_start_resume_add_dirs_symlinks_readonly_meta_and_orphans(tmp_path
         cancel_res = await mgr.cancel(orph_id)
         assert cancel_res["state"] == "cancelled"
         orphan_proc.wait(timeout=3.0)
+        # Durable persistence: subsequent status() reports cancelled, NOT failed
+        assert mgr.status(orph_id)["state"] == "cancelled"
     finally:
         if orphan_proc.poll() is None:
             orphan_proc.kill()
             orphan_proc.wait()
+
+    # PID-reuse protection: mismatched proc_start_time must NOT signal unrelated live process!
+    unrelated = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    try:
+        real_start = get_proc_start_time(unrelated.pid)
+        reuse_id = "omp-deadbeef05"
+        reuse_dir = existing_root / reuse_id
+        reuse_dir.mkdir(parents=True)
+        (reuse_dir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "job_id": reuse_id,
+                    "session_id": "reuse-sid",
+                    "session_dir": str(reuse_dir / "session"),
+                    "state": "running",
+                    "terminated": False,
+                    "pid": unrelated.pid,
+                    "proc_start_time": (real_start or 100) + 99999,
+                    "owner_pid": 99999999,
+                    "owner_start_time": 1,
+                    "cwd": str(tmp_path),
+                    "telemetry": {},
+                    "events_path": str(reuse_dir / "events.jsonl"),
+                    "final_text_path": str(reuse_dir / "final.txt"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert mgr.status(reuse_id)["state"] == "failed"
+        await mgr.cancel(reuse_id)
+        assert unrelated.poll() is None  # Unrelated process untouched!
+    finally:
+        unrelated.kill()
+        unrelated.wait()
+
+    # FIFO and directory named meta.json must neither block nor leak FDs
+    fifo_id = "omp-deadbeef06"
+    fifo_dir = existing_root / fifo_id
+    fifo_dir.mkdir(parents=True)
+    os.mkfifo(fifo_dir / "meta.json")
+    assert mgr.status()["jobs"] is not None  # completes without blocking on FIFO!
+
+    dir_id = "omp-deadbeef07"
+    dir_job = existing_root / dir_id
+    (dir_job / "meta.json").mkdir(parents=True)
+    with pytest.raises(ValueError, match="Unknown job_id"):
+        mgr.status(dir_id)
 
     await mgr.shutdown()
 
@@ -373,9 +436,9 @@ async def test_slow_progress_decoupled_bg_cleanup_and_simultaneous_resume_race(t
     assert leak_res["state"] == "done"
     assert leak_res["final_text"] == "LEAK_CLEANED"
 
-    # 4. Simultaneous concurrent resumes on the same completed job: strictly 1 succeeds, 1 fails
+    # 4. Simultaneous concurrent resumes (same manager AND second manager sharing state_dir)
     r1, r2 = await asyncio.gather(
-        mgr.resume(job_id=slow["job_id"], mode="continue", prompt="first"),
+        mgr.resume(job_id=slow["job_id"], mode="continue", prompt="MODE=STALL", idle_timeout_sec=60),
         mgr.resume(job_id=slow["job_id"], mode="continue", prompt="second"),
         return_exceptions=True,
     )
@@ -383,7 +446,12 @@ async def test_slow_progress_decoupled_bg_cleanup_and_simultaneous_resume_race(t
     errors = [r for r in (r1, r2) if isinstance(r, ValueError)]
     assert len(successes) == 1
     assert len(errors) == 1
-    await mgr.wait(successes[0]["job_id"])
+
+    mgr2 = OmpJobManager(state_dir=tmp_path / "state", omp_bin=str(fake))
+    with pytest.raises(ValueError, match="already has an active job"):
+        await mgr2.resume(job_id=slow["job_id"], mode="continue", prompt="cross-server")
+    await mgr.cancel(successes[0]["job_id"])
+    await mgr2.shutdown()
 
     # 5. Carriage-return stderr keeps job alive; idle timeout kills stalled
     cr = await mgr.start(prompt="MODE=CR_STDERR", cwd=str(tmp_path), idle_timeout_sec=1)

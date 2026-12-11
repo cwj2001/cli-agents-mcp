@@ -139,10 +139,10 @@ async def omp_resume(
     idle_timeout_sec: int | None = None,
     max_cost_usd: float | None = None,
 ) -> dict[str, Any]:
-    """Resume an omp job's session. Returns a new job_id to pass to omp_wait.
+    """Resume an omp job's session via non-interactive `--resume`. Returns a new job_id to pass to omp_wait.
 
-    mode='continue' sends a follow-up prompt. mode='restore' resumes an interrupted/stalled session via --resume
-    with an automatic continuation prompt if prompt is omitted.
+    mode='continue' sends a follow-up prompt. mode='restore' resumes an interrupted/stalled session with a
+    default continuation prompt when prompt is omitted (upstream `omp --restore` requires an interactive TTY).
     """
     return await _get_manager(ctx).resume(
         job_id=job_id,

@@ -25,7 +25,7 @@ src/cli_agents_mcp/
 - `omp_start` — non-blocking `omp -p --mode=json` run (`model`, `thinking`, `preset`, `read_only`, `max_cost_usd`, `idle_timeout_sec`)
 - `omp_wait` — event-driven wait with live MCP progress updates
 - `omp_status` — live telemetry (`phase`, `active_tools`, `idle_sec`, `touched_files`, `usage`) or job list
-- `omp_resume` — follow-up (`mode="continue"`) or crash/stall recovery (`mode="restore"`)
+- `omp_resume` — follow-up (`mode="continue"`) or non-interactive session recovery (`mode="restore"`, uses `--resume` with a continuation prompt since upstream `omp --restore` requires an interactive TTY)
 - `omp_cancel` — clean process-group termination while keeping session files
 
 ### `codex` (`python3 -m cli_agents_mcp.codex`)

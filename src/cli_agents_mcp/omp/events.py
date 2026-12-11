@@ -49,21 +49,30 @@ def _extract_mutated_paths(args: Any) -> list[str]:
     return found
 
 
-def _extract_paths_from_result(result: Any) -> list[str]:
-    """Also extract changed file paths from structured tool result details (e.g. ast_edit)."""
+def _extract_paths_from_result(result: Any) -> tuple[bool, list[str]]:
+    """Extract authoritative changed file paths from structured tool results (e.g. ast_edit).
+
+    Returns (authoritative, paths). When details.applied is False or an explicit list key
+    like changedFiles/files/paths is present (even if empty), authoritative=True prevents
+    falling back to input glob arguments.
+    """
     if not isinstance(result, dict):
-        return []
+        return False, []
     details = result.get("details")
     if not isinstance(details, dict):
-        return []
+        return False, []
+    if details.get("applied") is False:
+        return True, []
     found: list[str] = []
+    saw_list = False
     for key in ("changedFiles", "files", "paths"):
         vals = details.get(key)
         if isinstance(vals, list):
+            saw_list = True
             for v in vals:
                 if isinstance(v, str) and v and v not in found:
                     found.append(v)
-    return found
+    return saw_list, found
 
 
 def extract_text_from_content(content: Any) -> str:
@@ -226,8 +235,8 @@ class OmpTelemetry:
             dur = (now - active.started_at) if active else 0.0
             is_error = bool(ev.get("isError"))
             if not is_error and tool_name in FILE_MUTATING_TOOLS:
-                result_paths = _extract_paths_from_result(ev.get("result"))
-                paths_to_add = result_paths or (active.mutated_paths if active else [])
+                authoritative, result_paths = _extract_paths_from_result(ev.get("result"))
+                paths_to_add = result_paths if authoritative else (active.mutated_paths if active else [])
                 for p in paths_to_add:
                     if p not in self.touched_files:
                         self.touched_files.append(p)
