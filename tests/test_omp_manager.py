@@ -296,6 +296,9 @@ elif "MODE=ECHO_CALL_CHAIN" in prompt:
         + "|MAX_DEPTH="
         + os.environ.get("CLI_AGENTS_MCP_MAX_DEPTH", "")
     )
+elif "MODE=EMPTY_OK" in prompt:
+    emit({{"type": "turn_end"}})
+    sys.exit(0)
 elif "MODE=COST_LIMIT" in prompt:
     sys.exit(3)
 elif "MODE=FAIL" in prompt:
@@ -1342,18 +1345,18 @@ async def test_round5_consolidation_lifecycle_replay_watchdog_and_pinning(
 
     # 3. [Item #9] Cancelled queued replay opens ZERO FDs
     opened_in_worker = False
-    orig_open_reg = omp_manager_mod.open_regular_read_fd
+    orig_open_replay = omp_manager_mod._open_events_for_replay
 
-    def spy_open_reg(*args, **kwargs):
+    def spy_open_replay(*args, **kwargs):
         nonlocal opened_in_worker
         opened_in_worker = True
-        return orig_open_reg(*args, **kwargs)
+        return orig_open_replay(*args, **kwargs)
 
-    monkeypatch.setattr(omp_manager_mod, "open_regular_read_fd", spy_open_reg)
+    monkeypatch.setattr(omp_manager_mod, "_open_events_for_replay", spy_open_replay)
     res_cancelled = omp_manager_mod._recover_text_from_omp_events_worker(
         mgr._root_ref(), j_surr["job_id"], [True]
     )
-    assert res_cancelled == ("", False, False, False, None)
+    assert res_cancelled == ("", False, False, False, False, None)
     assert opened_in_worker is False
     monkeypatch.undo()
 
@@ -2768,4 +2771,95 @@ async def test_round12_omp_pid1_ancestor_terminated_reconcile_same_server_eio_re
     assert bad_res["state"] == "failed"
     assert "SHOULD_NOT_BYPASS" not in bad_res["final_text"]
 
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_round13_omp_replay_retry_eviction_empty_and_emfile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _make_fake_omp(tmp_path)
+    state = tmp_path / "r13_omp_state"
+    mgr = OmpJobManager(state_dir=state, omp_bin=str(fake), cancel_grace_sec=0.3)
+
+    monkeypatch.setattr(omp_manager_mod, "DEFAULT_STREAM_LIMIT", 2048)
+    monkeypatch.setattr(omp_manager_mod, "MAX_REPLAY_MATCH_LINE_BYTES", 8192)
+    monkeypatch.setattr(omp_manager_mod, "MAX_CACHED_TERMINAL_JOBS", 1)
+    orig_of = omp_manager_mod._recover_text_from_omp_events_open_file
+
+    def transient_eio_of(fobj):
+        with fobj:
+            pass
+        return "", False, False, True
+
+    # 1. [R13 #1] replay_read_failed never retains job_dir_fd or blocks cache eviction,
+    #    and disk replay still recovers once EIO clears!
+    monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", transient_eio_of)
+    j1 = await mgr.start(prompt="MODE=OVERSIZED_FINAL_RECOVERABLE", cwd=str(tmp_path))
+    r1 = await mgr.wait(j1["job_id"])
+    assert r1["state"] == "failed"
+    await asyncio.sleep(0.05)  # Allow _mark_thread_done callback to run
+    assert mgr._jobs[j1["job_id"]].replay_read_failed is True
+    assert mgr._jobs[j1["job_id"]].job_dir_fd is None
+
+    monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", orig_of)
+    for i in range(2):
+        jn = await mgr.start(prompt=f"normal job to evict j1 {i}", cwd=str(tmp_path))
+        await mgr.wait(jn["job_id"])
+    assert j1["job_id"] not in mgr._jobs
+    r1_disk = await mgr.wait(j1["job_id"])
+    assert r1_disk["final_text"].startswith("RECOVERED_BIG:")
+
+    # 2. [R13 #3] Successful empty replay on retry clears replay_read_failed, restores state="done",
+    #    clears transient replay error, and re-persists meta.json!
+    monkeypatch.setattr(omp_manager_mod, "MAX_CACHED_TERMINAL_JOBS", 16)
+    monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", transient_eio_of)
+    j_empty = await mgr.start(prompt="MODE=EMPTY_OK", cwd=str(tmp_path))
+    r_empty_fail = await mgr.wait(j_empty["job_id"])
+    assert r_empty_fail["state"] == "failed"
+    assert mgr._jobs[j_empty["job_id"]].replay_read_failed is True
+    assert mgr._jobs[j_empty["job_id"]].answer_unrecoverable is False
+
+    monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", orig_of)
+    r_empty_ok = await mgr.wait(j_empty["job_id"])
+    assert r_empty_ok["state"] == "done"
+    assert r_empty_ok.get("error") is None
+    assert r_empty_ok["final_text"] == ""
+    assert mgr._jobs[j_empty["job_id"]].replay_read_failed is False
+    empty_meta = json.loads((state / j_empty["job_id"] / "meta.json").read_text())
+    assert empty_meta["state"] == "done"
+    assert empty_meta["error"] is None
+
+    # 3. [R13 #4] Transient EMFILE when opening events.jsonl keeps replay_read_failed=True,
+    #    never sets answer_unrecoverable=True, and recovers once EMFILE clears!
+    real_os_open = omp_manager_mod.os.open
+    fail_emfile = [True]
+
+    def flaky_open(path, flags, *args, **kwargs):
+        if fail_emfile[0] and path == "events.jsonl" and (flags & os.O_ACCMODE) == os.O_RDONLY:
+            raise OSError(errno.EMFILE, "Too many open files")
+        return real_os_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(omp_manager_mod.os, "open", flaky_open)
+    j_em = await mgr.start(prompt="MODE=OVERSIZED_FINAL_RECOVERABLE", cwd=str(tmp_path))
+    r_em1 = await mgr.wait(j_em["job_id"])
+    assert r_em1["state"] == "failed"
+    assert mgr._jobs[j_em["job_id"]].replay_read_failed is True
+    assert mgr._jobs[j_em["job_id"]].answer_unrecoverable is False
+    # Retry while EMFILE still persists must NOT permanently set answer_unrecoverable!
+    r_em2 = await mgr.wait(j_em["job_id"])
+    assert r_em2["state"] == "failed"
+    assert mgr._jobs[j_em["job_id"]].replay_read_failed is True
+    assert mgr._jobs[j_em["job_id"]].answer_unrecoverable is False
+    assert json.loads((state / j_em["job_id"] / "meta.json").read_text())["answer_unrecoverable"] is False
+
+    fail_emfile[0] = False
+    r_em_ok = await mgr.wait(j_em["job_id"])
+    assert r_em_ok["state"] == "done"
+    assert r_em_ok.get("error") is None
+    assert r_em_ok["final_text"].startswith("RECOVERED_BIG:")
+    assert (state / j_em["job_id"] / "final.txt").read_text(encoding="utf-8").startswith("RECOVERED_BIG:")
+    assert json.loads((state / j_em["job_id"] / "meta.json").read_text())["state"] == "done"
+
+    monkeypatch.undo()
     await mgr.shutdown()
