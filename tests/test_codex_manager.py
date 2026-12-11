@@ -1260,12 +1260,14 @@ async def test_round12_codex_terminated_reconcile_same_server_eio_retry_and_malf
     monkeypatch.setattr(codex_manager_mod, "_recover_text_from_codex_events_open_file", orig_of)
     meta_before = (state / j_eio["job_id"] / "meta.json").read_text(encoding="utf-8")
     r_ok = await mgr.wait(j_eio["job_id"])
-    assert r_ok["state"] == "done"
-    assert r_ok.get("error") is None
+    assert r_ok["state"] == "failed"
+    assert r_ok["state"] == mgr.status(j_eio["job_id"])["state"]
     assert r_ok["final_text"].startswith("CODEX_RECOVERED_BIG:")
     assert not (state / j_eio["job_id"] / "final.txt").exists()
     assert (state / j_eio["job_id"] / "meta.json").read_text(encoding="utf-8") == meta_before
-    assert json.loads(meta_before)["replay_read_failed"] is True
+    meta_before_obj = json.loads(meta_before)
+    assert meta_before_obj["replay_read_failed"] is True
+    assert isinstance(meta_before_obj["events_size"], int) and meta_before_obj["events_size"] > 0
     monkeypatch.undo()
 
     # 2. [R12 #2] Dead owner + dead child group with terminated=False reconciles terminated=True on disk cancel()
@@ -1349,8 +1351,8 @@ async def test_round13_codex_readonly_replay_recovery_phase_eviction_replace_tru
             pass
         return "", False, True
 
-    # 1. Evicted & restarted disk wait() restores state="done" + recovered text identically to cached wait(),
-    #    with zero retained FDs and zero disk writes!
+    # 1. Evicted & restarted disk wait() agrees with cached wait() & status() (immutable state="failed"),
+    #    recovers final_text read-only with zero retained FDs and zero disk writes!
     monkeypatch.setattr(codex_manager_mod, "_recover_text_from_codex_events_open_file", transient_eio_of)
     j1 = await mgr.start(prompt="MODE=OVERSIZED_FINAL_RECOVERABLE", cwd=str(repo))
     r1 = await mgr.wait(j1["job_id"])
@@ -1359,12 +1361,15 @@ async def test_round13_codex_readonly_replay_recovery_phase_eviction_replace_tru
     assert mgr._jobs[j1["job_id"]].replay_read_failed is True
     assert mgr._jobs[j1["job_id"]].job_dir_fd is None
     meta1_before = (state / j1["job_id"] / "meta.json").read_text(encoding="utf-8")
-    assert json.loads(meta1_before)["replay_read_failed"] is True
+    meta1_obj = json.loads(meta1_before)
+    assert meta1_obj["replay_read_failed"] is True
+    assert meta1_obj["events_size"] == (state / j1["job_id"] / "events.jsonl").stat().st_size
 
     monkeypatch.setattr(codex_manager_mod, "_recover_text_from_codex_events_open_file", orig_of)
     r1_cached = await mgr.wait(j1["job_id"])
-    assert r1_cached["state"] == "done"
-    assert r1_cached.get("error") is None
+    assert r1_cached["state"] == "failed"
+    assert r1_cached["state"] == mgr.status(j1["job_id"])["state"]
+    assert r1_cached["error"] == r1["error"]
     assert r1_cached["final_text"].startswith("CODEX_RECOVERED_BIG:")
 
     for i in range(2):
@@ -1373,17 +1378,44 @@ async def test_round13_codex_readonly_replay_recovery_phase_eviction_replace_tru
     assert j1["job_id"] not in mgr._jobs
 
     r1_evicted = await mgr.wait(j1["job_id"])
-    assert r1_evicted["state"] == "done"
-    assert r1_evicted.get("error") is None
+    assert r1_evicted["state"] == "failed"
+    assert r1_evicted["error"] == r1["error"]
     assert r1_evicted["final_text"] == r1_cached["final_text"]
 
     fresh = CodexJobManager(state_dir=state, codex_bin=str(fake))
     r1_fresh = await fresh.wait(j1["job_id"])
-    assert r1_fresh["state"] == "done"
-    assert r1_fresh.get("error") is None
+    assert r1_fresh["state"] == "failed"
+    assert r1_fresh["error"] == r1["error"]
     assert r1_fresh["final_text"] == r1_cached["final_text"]
     assert not (state / j1["job_id"] / "final.txt").exists()
     assert (state / j1["job_id"] / "meta.json").read_text(encoding="utf-8") == meta1_before
+
+    # 1b. Cancelled disk job does NOT flip state="cancelled" to "failed" on replay rejection!
+    canc_id = "codex-deadbeef13131313"
+    canc_dir = state / canc_id
+    canc_dir.mkdir(parents=True)
+    (canc_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "job_id": canc_id,
+                "thread_id": "tid-canc",
+                "kind": "exec",
+                "state": "cancelled",
+                "terminated": True,
+                "error": "Cancelled by caller.",
+                "events_ident": [999, 999],
+                "events_size": 100,
+                "cwd": str(repo),
+                "sandbox": "read-only",
+                "telemetry": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_canc = await fresh.wait(canc_id)
+    assert r_canc["state"] == "cancelled"
+    assert r_canc["error"] == "Cancelled by caller."
+    assert r_canc["final_text"] == ""
 
     # 2. Codex exit_code==0 with turn.failed (telemetry.phase=="failed") + transient EIO:
     #    both cached & fresh/disk wait() return recovered text while keeping state="failed" & turn.failed error!
@@ -1427,14 +1459,19 @@ async def test_round13_codex_readonly_replay_recovery_phase_eviction_replace_tru
     assert r_rep["final_text"] == ""
     assert sorted(p.name for p in orig_rep_dir.iterdir()) == ["events.jsonl"]
 
-    # 4. In-place truncated empty spool NEVER turns a lost oversized answer into state="done"!
+    # 4. Partial in-place spool truncation (keeping EARLY_PROGRESS on same inode!) is rejected via events_size!
     monkeypatch.setattr(codex_manager_mod, "_recover_text_from_codex_events_open_file", transient_eio_of)
     j_trunc = await mgr.start(prompt="MODE=OVERSIZED_FINAL_RECOVERABLE", cwd=str(repo))
     r_trunc_init = await mgr.wait(j_trunc["job_id"])
     assert r_trunc_init["state"] == "failed"
     trunc_meta_before = (state / j_trunc["job_id"] / "meta.json").read_text(encoding="utf-8")
-    with open(state / j_trunc["job_id"] / "events.jsonl", "r+b") as tf:
-        tf.truncate(0)
+    ev_trunc_path = state / j_trunc["job_id"] / "events.jsonl"
+    raw_ev = ev_trunc_path.read_bytes()
+    cut_at = raw_ev.index(b"EARLY_PROGRESS")
+    cut_end = raw_ev.index(b"\n", cut_at) + 1
+    assert cut_end < len(raw_ev)
+    with open(ev_trunc_path, "r+b") as tf:
+        tf.truncate(cut_end)
 
     monkeypatch.setattr(codex_manager_mod, "_recover_text_from_codex_events_open_file", orig_of)
     for label_res in (await mgr.wait(j_trunc["job_id"]), await fresh.wait(j_trunc["job_id"])):
@@ -1445,7 +1482,7 @@ async def test_round13_codex_readonly_replay_recovery_phase_eviction_replace_tru
     assert (state / j_trunc["job_id"] / "meta.json").read_text(encoding="utf-8") == trunc_meta_before
 
     # 5. Transient EMFILE when opening events.jsonl keeps replay_read_failed=True,
-    #    never sets answer_unrecoverable=True, and recovers read-only once EMFILE clears!
+    #    never sets answer_unrecoverable=True, and recovers final_text read-only once EMFILE clears!
     real_os_open = codex_manager_mod.os.open
     fail_emfile = [True]
 
@@ -1468,8 +1505,7 @@ async def test_round13_codex_readonly_replay_recovery_phase_eviction_replace_tru
 
     fail_emfile[0] = False
     r_em_ok = await mgr.wait(j_em["job_id"])
-    assert r_em_ok["state"] == "done"
-    assert r_em_ok.get("error") is None
+    assert r_em_ok["state"] == "failed"
     assert r_em_ok["final_text"].startswith("CODEX_RECOVERED_BIG:")
     assert not (state / j_em["job_id"] / "final.txt").exists()
 

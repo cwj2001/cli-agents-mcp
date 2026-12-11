@@ -253,12 +253,21 @@ def _open_events_for_replay(
                 pass
 
 
+def _parse_events_size(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+        return raw
+    return -1
+
+
 def _recover_text_from_omp_events_worker(
     state_root: int | Path,
     job_id: str,
     cancelled: list[bool],
     pinned_dir_fd: int | None = None,
     expected_ident: tuple[int, int] | None = None,
+    min_size: int | None = None,
 ) -> tuple[str, bool, bool, bool, bool, tuple[int, int] | None]:
     """Open events.jsonl only once executing in the worker thread (zero FDs held while queued).
 
@@ -270,7 +279,8 @@ def _recover_text_from_omp_events_worker(
     if ev_fd is None:
         if open_transient:
             return "", False, False, True, True, None
-        return "", False, False, (expected_ident is not None), False, None
+        expected_present = expected_ident is not None or (min_size is not None and min_size != 0)
+        return "", False, False, expected_present, False, None
     read_ident: tuple[int, int] | None = None
     try:
         st = os.fstat(ev_fd)
@@ -279,6 +289,9 @@ def _recover_text_from_omp_events_worker(
             return "", False, False, True, False, None
         read_ident = (st.st_dev, st.st_ino)
         if expected_ident is not None and read_ident != expected_ident:
+            os.close(ev_fd)
+            return "", False, False, True, False, None
+        if min_size is not None and (min_size < 0 or st.st_size < min_size):
             os.close(ev_fd)
             return "", False, False, True, False, None
     except OSError as exc:
@@ -306,6 +319,7 @@ async def _recover_text_from_omp_events_async(
     *,
     pinned_dir_fd: int | None = None,
     expected_ident: tuple[int, int] | None = None,
+    min_size: int | None = None,
 ) -> tuple[str, bool, bool, bool, bool, tuple[int, int] | None]:
     cancelled = [False]
     try:
@@ -316,6 +330,7 @@ async def _recover_text_from_omp_events_async(
             cancelled,
             pinned_dir_fd,
             expected_ident,
+            min_size,
         )
     except BaseException:
         cancelled[0] = True
@@ -357,6 +372,7 @@ class OmpJob:
     final_text_saved: bool = False
     final_text_ident: tuple[int, int] | None = None
     events_ident: tuple[int, int] | None = None
+    events_size: int | None = None
     spool_complete: bool = True
     answer_unrecoverable: bool = False
     replay_read_failed: bool = False
@@ -434,6 +450,7 @@ class OmpJob:
             "telemetry": snap,
             "events_path": str(self.events_path),
             "events_ident": list(self.events_ident) if self.events_ident is not None else None,
+            "events_size": self.events_size,
             "answer_unrecoverable": self.answer_unrecoverable,
             "replay_read_failed": self.replay_read_failed,
             "final_text_path": str(self.final_text_path),
@@ -520,6 +537,7 @@ class OmpJobManager:
         job: OmpJob | None = None,
         pinned_dir_fd: int | None = None,
         expected_ident: tuple[int, int] | None = None,
+        min_size: int | None = None,
         allow_during_shutdown: bool = False,
     ) -> tuple[str, bool, bool, bool, bool, tuple[int, int] | None]:
         if self._shutting_down and not allow_during_shutdown:
@@ -568,6 +586,7 @@ class OmpJobManager:
                     cancelled,
                     pinned_dir_fd,
                     expected_ident,
+                    min_size,
                 )
             finally:
                 try:
@@ -1676,12 +1695,20 @@ class OmpJobManager:
             finally:
                 if raw_f is not None:
                     try:
+                        raw_f.flush()
+                    except (OSError, ValueError):
+                        job.spool_complete = False
+                    try:
                         st = os.fstat(raw_f.fileno())
                         if stat.S_ISREG(st.st_mode):
                             job.events_ident = (st.st_dev, st.st_ino)
+                            job.events_size = st.st_size
                     except (OSError, ValueError):
                         pass
-                    raw_f.close()
+                    try:
+                        raw_f.close()
+                    except OSError:
+                        job.spool_complete = False
 
         async def read_stderr() -> None:
             err_f = None
@@ -1789,6 +1816,7 @@ class OmpJobManager:
                             job.job_id,
                             job=job,
                             expected_ident=job.events_ident,
+                            min_size=job.events_size,
                             allow_during_shutdown=True,
                         )
                     else:
@@ -2132,22 +2160,21 @@ class OmpJobManager:
                 and job.events_ident is not None
             ):
                 rec, sk_msg, sk_ae, r_err, r_transient, r_ident = await self._recover_events_async(
-                    job.job_id, job=job, expected_ident=job.events_ident
+                    job.job_id,
+                    job=job,
+                    expected_ident=job.events_ident,
+                    min_size=job.events_size,
                 )
                 if (
                     not r_transient
                     and not r_err
                     and not sk_msg
-                    and not (sk_ae and not rec)
+                    and not sk_ae
                     and r_ident is not None
                     and rec
                 ):
                     final_text = sanitize_utf8_text(rec)
                     source = verify_path_matches_ident(r_ident, job.events_path)
-                    if meta.get("exit_code") == 0 and meta.get("state") == "failed":
-                        meta = dict(meta)
-                        meta["state"] = "done"
-                        meta["error"] = None
             return self._format_terminal_result(meta, final_text, source)
 
         meta = self._load_job_meta(job_id)
@@ -2178,17 +2205,19 @@ class OmpJobManager:
                     source_path = verify_artifact_path_matches_fd(dir_fd, "final.txt", job_dir / "final.txt")
         if not final_text and not meta.get("answer_unrecoverable"):
             expected_ev_ident = parse_events_ident(meta.get("events_ident"))
+            expected_ev_size = _parse_events_size(meta.get("events_size"))
             recovered, skipped_msg, skipped_agent_end, replay_read_err, replay_transient_err, read_ident = (
-                await self._recover_events_async(job_id, expected_ident=expected_ev_ident)
+                await self._recover_events_async(
+                    job_id, expected_ident=expected_ev_ident, min_size=expected_ev_size
+                )
             )
-            if (
-                replay_transient_err
-                or replay_read_err
-                or skipped_msg
-                or (skipped_agent_end and not recovered)
-            ):
+            reject_skipped_ae = skipped_agent_end and (
+                not recovered or bool(meta.get("replay_read_failed"))
+            )
+            if replay_transient_err or replay_read_err or skipped_msg or reject_skipped_ae:
                 meta = dict(meta)
-                meta["state"] = "failed"
+                if meta.get("state") == "done":
+                    meta["state"] = "failed"
                 meta["error"] = (
                     meta.get("error")
                     or f"Failed to replay final assistant response from events.jsonl (exceeded {MAX_REPLAY_MATCH_LINE_BYTES} bytes, I/O error, or rotated log); "
@@ -2199,16 +2228,6 @@ class OmpJobManager:
             elif recovered:
                 final_text = sanitize_utf8_text(recovered)
                 source_path = verify_path_matches_ident(read_ident, job_dir / "events.jsonl")
-                if (
-                    meta.get("replay_read_failed")
-                    and expected_ev_ident is not None
-                    and read_ident is not None
-                    and meta.get("exit_code") == 0
-                    and meta.get("state") == "failed"
-                ):
-                    meta = dict(meta)
-                    meta["state"] = "done"
-                    meta["error"] = None
         return self._format_terminal_result(meta, final_text, source_path)
 
     def status(self, job_id: str | None = None) -> dict[str, Any]:

@@ -2707,16 +2707,18 @@ async def test_round12_omp_pid1_ancestor_terminated_reconcile_same_server_eio_re
     assert mgr._jobs[j_eio["job_id"]].answer_unrecoverable is False
     assert mgr._jobs[j_eio["job_id"]].replay_read_failed is True
 
-    # EIO clears -> retry wait() on the SAME owning manager (pure read-only, zero disk mutation)!
+    # EIO clears -> retry wait() on the SAME owning manager (pure read-only, immutable terminal state)!
     monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", orig_of)
     meta_before = (state / j_eio["job_id"] / "meta.json").read_text(encoding="utf-8")
     r_ok = await mgr.wait(j_eio["job_id"])
-    assert r_ok["state"] == "done"
-    assert r_ok.get("error") is None
+    assert r_ok["state"] == "failed"
+    assert r_ok["state"] == mgr.status(j_eio["job_id"])["state"]
     assert r_ok["final_text"].startswith("RECOVERED_BIG:")
     assert not (state / j_eio["job_id"] / "final.txt").exists()
     assert (state / j_eio["job_id"] / "meta.json").read_text(encoding="utf-8") == meta_before
-    assert json.loads(meta_before)["replay_read_failed"] is True
+    meta_before_obj = json.loads(meta_before)
+    assert meta_before_obj["replay_read_failed"] is True
+    assert isinstance(meta_before_obj["events_size"], int) and meta_before_obj["events_size"] > 0
     monkeypatch.undo()
 
     # 2. [R12 #2] Dead owner + dead child group with terminated=False reconciles terminated=True on disk cancel()
@@ -2791,8 +2793,8 @@ async def test_round13_omp_readonly_replay_recovery_eviction_replace_truncate_an
             pass
         return "", False, False, True
 
-    # 1. Evicted & restarted disk wait() restores state="done" + recovered text identically to cached wait(),
-    #    with zero retained FDs and zero disk writes!
+    # 1. Evicted & restarted disk wait() agrees with cached wait() & status() (immutable state="failed"),
+    #    recovers final_text read-only with zero retained FDs and zero disk writes!
     monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", transient_eio_of)
     j1 = await mgr.start(prompt="MODE=OVERSIZED_FINAL_RECOVERABLE", cwd=str(tmp_path))
     r1 = await mgr.wait(j1["job_id"])
@@ -2801,12 +2803,15 @@ async def test_round13_omp_readonly_replay_recovery_eviction_replace_truncate_an
     assert mgr._jobs[j1["job_id"]].replay_read_failed is True
     assert mgr._jobs[j1["job_id"]].job_dir_fd is None
     meta1_before = (state / j1["job_id"] / "meta.json").read_text(encoding="utf-8")
-    assert json.loads(meta1_before)["replay_read_failed"] is True
+    meta1_obj = json.loads(meta1_before)
+    assert meta1_obj["replay_read_failed"] is True
+    assert meta1_obj["events_size"] == (state / j1["job_id"] / "events.jsonl").stat().st_size
 
     monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", orig_of)
     r1_cached = await mgr.wait(j1["job_id"])
-    assert r1_cached["state"] == "done"
-    assert r1_cached.get("error") is None
+    assert r1_cached["state"] == "failed"
+    assert r1_cached["state"] == mgr.status(j1["job_id"])["state"]
+    assert r1_cached["error"] == r1["error"]
     assert r1_cached["final_text"].startswith("RECOVERED_BIG:")
 
     for i in range(2):
@@ -2815,17 +2820,42 @@ async def test_round13_omp_readonly_replay_recovery_eviction_replace_truncate_an
     assert j1["job_id"] not in mgr._jobs
 
     r1_evicted = await mgr.wait(j1["job_id"])
-    assert r1_evicted["state"] == "done"
-    assert r1_evicted.get("error") is None
+    assert r1_evicted["state"] == "failed"
+    assert r1_evicted["error"] == r1["error"]
     assert r1_evicted["final_text"] == r1_cached["final_text"]
 
     fresh = OmpJobManager(state_dir=state, omp_bin=str(fake))
     r1_fresh = await fresh.wait(j1["job_id"])
-    assert r1_fresh["state"] == "done"
-    assert r1_fresh.get("error") is None
+    assert r1_fresh["state"] == "failed"
+    assert r1_fresh["error"] == r1["error"]
     assert r1_fresh["final_text"] == r1_cached["final_text"]
     assert not (state / j1["job_id"] / "final.txt").exists()
     assert (state / j1["job_id"] / "meta.json").read_text(encoding="utf-8") == meta1_before
+
+    # 1b. Cancelled disk job does NOT flip state="cancelled" to "failed" on replay rejection!
+    canc_id = "omp-deadbeef13131313"
+    canc_dir = state / canc_id
+    canc_dir.mkdir(parents=True)
+    (canc_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "job_id": canc_id,
+                "session_id": "s-canc",
+                "state": "cancelled",
+                "terminated": True,
+                "error": "Cancelled by caller.",
+                "events_ident": [999, 999],
+                "events_size": 100,
+                "cwd": str(tmp_path),
+                "telemetry": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_canc = await fresh.wait(canc_id)
+    assert r_canc["state"] == "cancelled"
+    assert r_canc["error"] == "Cancelled by caller."
+    assert r_canc["final_text"] == ""
 
     # 2. Replaced job dir is NEVER written to during wait() retry (zero decoy mutation, decoy rejected)!
     monkeypatch.setattr(omp_manager_mod, "MAX_CACHED_TERMINAL_JOBS", 16)
@@ -2850,15 +2880,31 @@ async def test_round13_omp_readonly_replay_recovery_eviction_replace_truncate_an
     assert r_rep["final_text"] == ""
     assert sorted(p.name for p in orig_rep_dir.iterdir()) == ["events.jsonl"]
 
-    # 3. In-place truncated empty spool NEVER turns a lost oversized answer into state="done"!
+    # 3. Partial in-place spool truncation (keeping EARLY_PROGRESS on same inode!) is rejected via events_size!
     monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", transient_eio_of)
     j_trunc = await mgr.start(prompt="MODE=OVERSIZED_FINAL_RECOVERABLE", cwd=str(tmp_path))
     r_trunc_init = await mgr.wait(j_trunc["job_id"])
     assert r_trunc_init["state"] == "failed"
     trunc_meta_before = (state / j_trunc["job_id"] / "meta.json").read_text(encoding="utf-8")
-    # Truncate events.jsonl in place (preserving exact st_dev/st_ino!)
-    with open(state / j_trunc["job_id"] / "events.jsonl", "r+b") as tf:
-        tf.truncate(0)
+    # Also verify skipped_agent_end on replay_read_failed rejects stale EARLY_PROGRESS on cached & disk wait()!
+    def skipped_ae_after_early_of(fobj):
+        with fobj:
+            pass
+        return "EARLY_PROGRESS", False, True, False
+
+    monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", skipped_ae_after_early_of)
+    for label_res in (await mgr.wait(j_trunc["job_id"]), await fresh.wait(j_trunc["job_id"])):
+        assert label_res["state"] == "failed"
+        assert label_res["final_text"] == ""
+
+    # Truncate events.jsonl in place right after EARLY_PROGRESS line (same inode, valid JSONL, < events_size!)
+    ev_trunc_path = state / j_trunc["job_id"] / "events.jsonl"
+    raw_ev = ev_trunc_path.read_bytes()
+    cut_at = raw_ev.index(b"EARLY_PROGRESS")
+    cut_end = raw_ev.index(b"\n", cut_at) + 1
+    assert cut_end < len(raw_ev)
+    with open(ev_trunc_path, "r+b") as tf:
+        tf.truncate(cut_end)
 
     monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", orig_of)
     r_trunc_cached = await mgr.wait(j_trunc["job_id"])
@@ -2873,7 +2919,7 @@ async def test_round13_omp_readonly_replay_recovery_eviction_replace_truncate_an
     assert (state / j_trunc["job_id"] / "meta.json").read_text(encoding="utf-8") == trunc_meta_before
 
     # 4. Transient EMFILE when opening events.jsonl keeps replay_read_failed=True,
-    #    never sets answer_unrecoverable=True, and recovers read-only once EMFILE clears!
+    #    never sets answer_unrecoverable=True, and recovers final_text read-only once EMFILE clears!
     real_os_open = omp_manager_mod.os.open
     fail_emfile = [True]
 
@@ -2896,8 +2942,7 @@ async def test_round13_omp_readonly_replay_recovery_eviction_replace_truncate_an
 
     fail_emfile[0] = False
     r_em_ok = await mgr.wait(j_em["job_id"])
-    assert r_em_ok["state"] == "done"
-    assert r_em_ok.get("error") is None
+    assert r_em_ok["state"] == "failed"
     assert r_em_ok["final_text"].startswith("RECOVERED_BIG:")
     assert not (state / j_em["job_id"] / "final.txt").exists()
 
