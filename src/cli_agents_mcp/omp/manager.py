@@ -32,13 +32,15 @@ from ..runtime import (
     atomic_write_artifact_text,
     binary_bin_dirs,
     build_child_env,
+    close_subprocess_read_pipes,
     create_private_subdir_at,
     drain_readers_after_exit,
+    find_live_group_pids,
     find_verified_group_pids,
     force_kill_pgid_sync,
     get_proc_start_time,
-    is_group_live,
-    is_pgid_alive,
+    has_linux_proc,
+    has_live_group_members,
     is_same_process,
     is_unverified_legacy_group_live,
     iter_matching_jsonl_file,
@@ -49,9 +51,11 @@ from ..runtime import (
     open_state_root_fd,
     read_artifact_text,
     resolve_binary,
+    sanitize_utf8_text,
     state_id_from_fd,
     supports_proc_self_fd,
     terminate_pgid,
+    terminate_stray_job_processes,
     terminate_verified_orphan_group,
     validate_job_id,
     verify_artifact_path_matches_fd,
@@ -63,25 +67,49 @@ VALID_THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "ma
 READ_ONLY_TOOLS = "read,grep,glob"
 DEFAULT_RESTORE_PROMPT = "Continue from where the previous turn was interrupted."
 OMP_TEXT_NEEDLES = (b'"agent_end"', b'"message_end"')
+OMP_EXCLUDE_HEADER_NEEDLES = (
+    b'"role":"toolResult"',
+    b'"role": "toolResult"',
+    b'"role":"user"',
+    b'"role": "user"',
+)
 ACTIVE_OR_ORPHAN_STATES = ("running", "orphaned", "orphaned_unverified")
 
 
-def _recover_text_from_omp_events_open_file(fobj: IO[bytes]) -> tuple[str, bool]:
+def _classify_omp_oversized_prefix(prefix: bytes) -> str | None:
+    """Classify an oversized OMP JSONL header as 'agent_end', assistant 'message_end', or None."""
+    if b'"agent_end"' in prefix:
+        return "agent_end"
+    if b'"message_end"' in prefix:
+        if any(ex in prefix for ex in OMP_EXCLUDE_HEADER_NEEDLES):
+            return None
+        if b'"role":"assistant"' in prefix or b'"role": "assistant"' in prefix:
+            return "message_end"
+    return None
+
+
+def _recover_text_from_omp_events_open_file(fobj: IO[bytes]) -> tuple[str, bool, bool]:
     """Recover final assistant text from an owned events.jsonl file in bounded memory.
 
-    Returns (last_text, skipped_oversized_after_last_text).
+    Returns (last_text, skipped_assistant_msg_after_last, skipped_agent_end_after_last).
     """
     last_text = ""
-    skipped_oversized_after_last = False
+    skipped_msg_after_last = False
+    skipped_agent_end_after_last = False
 
-    def on_oversized_match() -> None:
-        nonlocal skipped_oversized_after_last
-        skipped_oversized_after_last = True
+    def on_oversized_match(prefix: bytes) -> None:
+        nonlocal skipped_msg_after_last, skipped_agent_end_after_last
+        kind = _classify_omp_oversized_prefix(prefix)
+        if kind == "message_end":
+            skipped_msg_after_last = True
+        elif kind == "agent_end":
+            skipped_agent_end_after_last = True
 
     for ev in iter_matching_jsonl_file(
         fobj,
         OMP_TEXT_NEEDLES,
         max_line_bytes=MAX_REPLAY_MATCH_LINE_BYTES,
+        exclude_header_needles=OMP_EXCLUDE_HEADER_NEEDLES,
         on_oversized_match=on_oversized_match,
     ):
         ev_type = ev.get("type")
@@ -89,22 +117,35 @@ def _recover_text_from_omp_events_open_file(fobj: IO[bytes]) -> tuple[str, bool]
             txt = extract_final_text(ev.get("messages"))
             if txt:
                 last_text = txt
-                skipped_oversized_after_last = False
+                skipped_msg_after_last = False
+                skipped_agent_end_after_last = False
         elif ev_type == "message_end":
             msg = ev.get("message")
             if isinstance(msg, dict) and msg.get("role") == "assistant":
                 txt = extract_text_from_content(msg.get("content"))
                 if txt:
                     last_text = txt
-                    skipped_oversized_after_last = False
-    return last_text, skipped_oversized_after_last
+                    skipped_msg_after_last = False
+                    skipped_agent_end_after_last = False
+    return last_text, skipped_msg_after_last, skipped_agent_end_after_last
 
 
-async def _recover_text_from_omp_events_async(state_root: int | Path, job_id: str) -> tuple[str, bool]:
-    with open_job_dir_fd(state_root, job_id, "omp") as dir_fd:
-        ev_fd = open_regular_read_fd(dir_fd, "events.jsonl") if dir_fd is not None else None
+def _recover_text_from_omp_events_worker(
+    state_root: int | Path,
+    job_id: str,
+    cancelled: list[bool],
+    pinned_dir_fd: int | None = None,
+) -> tuple[str, bool, bool]:
+    """Open events.jsonl only once executing in the worker thread (zero FDs held while queued)."""
+    if cancelled[0]:
+        return "", False, False
+    if pinned_dir_fd is not None:
+        ev_fd = open_regular_read_fd(pinned_dir_fd, "events.jsonl")
+    else:
+        with open_job_dir_fd(state_root, job_id, "omp") as dir_fd:
+            ev_fd = open_regular_read_fd(dir_fd, "events.jsonl") if dir_fd is not None else None
     if ev_fd is None:
-        return "", False
+        return "", False, False
     try:
         fobj = os.fdopen(ev_fd, "rb")
     except BaseException:
@@ -113,8 +154,23 @@ async def _recover_text_from_omp_events_async(state_root: int | Path, job_id: st
         except OSError:
             pass
         raise
-    # Ownership of ev_fd now belongs strictly to fobj; worker's `with fobj:` closes it exactly once.
-    return await asyncio.to_thread(_recover_text_from_omp_events_open_file, fobj)
+    return _recover_text_from_omp_events_open_file(fobj)
+
+
+async def _recover_text_from_omp_events_async(
+    state_root: int | Path,
+    job_id: str,
+    *,
+    pinned_dir_fd: int | None = None,
+) -> tuple[str, bool, bool]:
+    cancelled = [False]
+    try:
+        return await asyncio.to_thread(
+            _recover_text_from_omp_events_worker, state_root, job_id, cancelled, pinned_dir_fd
+        )
+    except BaseException:
+        cancelled[0] = True
+        raise
 
 
 @dataclass
@@ -146,10 +202,12 @@ class OmpJob:
     error: str | None = None
     started_at: float = field(default_factory=time.time)
     last_activity_at: float = field(default_factory=time.time)
+    last_activity_mono: float = field(default_factory=time.monotonic)
     finished_at: float | None = None
     persisted_terminal: bool = False
     final_text_saved: bool = False
     spool_complete: bool = True
+    job_dir_fd: int | None = field(default=None, repr=False)
     telemetry: OmpTelemetry = field(default_factory=OmpTelemetry)
     stderr_tail: deque[str] = field(default_factory=lambda: deque(maxlen=STDERR_TAIL_LIMIT))
     proc: asyncio.subprocess.Process | None = field(default=None, repr=False)
@@ -159,6 +217,20 @@ class OmpJob:
     progress_callbacks: list[ProgressCallback] = field(default_factory=list, repr=False)
     progress_seq: int = 0
     _last_persist_at: float = 0.0
+
+    def close_dir_fd(self) -> None:
+        if self.job_dir_fd is not None:
+            try:
+                os.close(self.job_dir_fd)
+            except OSError:
+                pass
+            self.job_dir_fd = None
+
+    def __del__(self) -> None:
+        try:
+            self.close_dir_fd()
+        except Exception:
+            pass
 
     @property
     def events_path(self) -> Path:
@@ -199,7 +271,7 @@ class OmpJob:
             "last_activity_at": self.last_activity_at,
             "finished_at": self.finished_at,
             "elapsed_sec": round(max(0.0, end_ts - self.started_at), 1),
-            "idle_sec": round(max(0.0, ts - self.last_activity_at), 1)
+            "idle_sec": round(max(0.0, time.monotonic() - self.last_activity_mono), 1)
             if self.state == "running"
             else 0.0,
             "exit_code": self.exit_code,
@@ -215,6 +287,9 @@ class OmpJob:
         if not force and (now - self._last_persist_at) < 2.0:
             return
         self._last_persist_at = now
+        if self.job_dir_fd is not None:
+            atomic_write_artifact_json(self.job_dir_fd, "meta.json", self.to_meta(now))
+            return
         with open_job_dir_fd(self.state_root, self.job_id, "omp") as dir_fd:
             if dir_fd is None:
                 raise OSError(f"Validated job directory unavailable: {self.job_dir}")
@@ -253,6 +328,11 @@ class OmpJobManager:
             raise
         self._orphan_cancel_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
         self._unpersisted_orphan_meta: dict[str, dict[str, Any]] = {}
+        self._shutting_down = False
+        self._inflight_launches = 0
+        self._launches_drained = asyncio.Event()
+        self._launches_drained.set()
+        self._replay_tasks: set[asyncio.Task[Any]] = set()
 
     def _close_state_root_fd(self) -> None:
         if self._state_root_fd is not None:
@@ -264,6 +344,8 @@ class OmpJobManager:
 
     def __del__(self) -> None:
         try:
+            for job in getattr(self, "_jobs", {}).values():
+                job.close_dir_fd()
             if hasattr(self, "_reservations"):
                 self._reservations.close()
             self._close_state_root_fd()
@@ -272,6 +354,38 @@ class OmpJobManager:
 
     def _root_ref(self) -> int | Path:
         return self._state_root_fd if self._state_root_fd is not None else self.state_dir
+
+    async def _recover_events_async(
+        self, job_id: str, *, pinned_dir_fd: int | None = None
+    ) -> tuple[str, bool, bool]:
+        cancelled = [False]
+        task: asyncio.Task[tuple[str, bool, bool]] = asyncio.create_task(
+            asyncio.to_thread(
+                _recover_text_from_omp_events_worker,
+                self._root_ref(),
+                job_id,
+                cancelled,
+                pinned_dir_fd,
+            )
+        )
+        self._replay_tasks.add(task)
+        task.add_done_callback(self._replay_tasks.discard)
+        try:
+            return await asyncio.shield(task)
+        except BaseException:
+            cancelled[0] = True
+            raise
+
+    def _maybe_retry_terminal_persist(self, job: OmpJob) -> None:
+        if job.state in TERMINAL_STATES and job.done_event.is_set() and not job.persisted_terminal:
+            try:
+                job.persist(force=True)
+                job.persisted_terminal = True
+                if job.terminated and (not job.telemetry.final_text or job.final_text_saved):
+                    job.close_dir_fd()
+                self._evict_old_terminal_jobs()
+            except OSError:
+                pass
 
     def _iter_disk_job_ids(self) -> list[str]:
         try:
@@ -282,7 +396,7 @@ class OmpJobManager:
 
     def _create_job_dirs(
         self, job_id: str, *, create_session: bool
-    ) -> tuple[Path, Path, int | None]:
+    ) -> tuple[Path, Path, int, int | None]:
         validate_job_id(job_id, "omp")
         root_fd = self._state_root_fd
         owned_root = False
@@ -292,13 +406,15 @@ class OmpJobManager:
         job_fd: int | None = None
         sess_fd: int | None = None
         try:
-            job_fd = create_private_subdir_at(root_fd, job_id)
+            job_fd = create_private_subdir_at(root_fd, job_id, exist_ok=False)
             if create_session:
-                sess_fd = create_private_subdir_at(job_fd, "session")
+                sess_fd = create_private_subdir_at(job_fd, "session", exist_ok=False)
             job_dir = self.state_dir / job_id
+            ret_job_fd = job_fd
             ret_sess_fd = sess_fd
+            job_fd = None  # Ownership transferred to caller
             sess_fd = None  # Ownership transferred to caller
-            return job_dir, job_dir / "session", ret_sess_fd
+            return job_dir, job_dir / "session", ret_job_fd, ret_sess_fd
         finally:
             if sess_fd is not None:
                 try:
@@ -364,7 +480,7 @@ class OmpJobManager:
             if sid == session_id and (
                 job.state not in TERMINAL_STATES
                 or not job.done_event.is_set()
-                or (not job.terminated and is_group_live(job.pid or 0))
+                or (not job.terminated and has_live_group_members(job.pid or 0))
             ):
                 eff_state = "orphaned" if (job.done_event.is_set() and not job.terminated) else job.state
                 return jid, eff_state
@@ -411,7 +527,53 @@ class OmpJobManager:
             return
         terminal.sort(key=lambda j: j.finished_at or j.started_at)
         for old in terminal[: len(terminal) - MAX_CACHED_TERMINAL_JOBS]:
+            old.close_dir_fd()
             self._jobs.pop(old.job_id, None)
+
+    async def _run_short_cli(self, argv: list[str], env: dict[str, str]) -> tuple[int, bytes, bytes]:
+        """Run a short-lived CLI helper with bounded reader drain and post-exit group cleanup."""
+        proc: asyncio.subprocess.Process | None = None
+        out_task: asyncio.Task[bytes] | None = None
+        err_task: asyncio.Task[bytes] | None = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+                start_new_session=True,
+            )
+            assert proc.stdout is not None and proc.stderr is not None
+            out_task = asyncio.create_task(proc.stdout.read())
+            err_task = asyncio.create_task(proc.stderr.read())
+            rc = await wait_for_leader_exit(proc)
+            await drain_readers_after_exit(
+                proc.pid,
+                proc,
+                [out_task, err_task],
+                eof_grace_sec=self.reader_eof_grace_sec,
+                kill_grace_sec=1.0,
+            )
+            out_bytes = out_task.result() if out_task.done() and not out_task.cancelled() else b""
+            err_bytes = err_task.result() if err_task.done() and not err_task.cancelled() else b""
+            return rc, out_bytes, err_bytes
+        finally:
+            for t in (out_task, err_task):
+                if t is not None and not t.done():
+                    t.cancel()
+            if out_task is not None or err_task is not None:
+                await asyncio.gather(
+                    *(t for t in (out_task, err_task) if t is not None),
+                    return_exceptions=True,
+                )
+            if proc is not None and (proc.returncode is None or has_live_group_members(proc.pid)):
+                try:
+                    await asyncio.shield(terminate_pgid(proc.pid, proc=proc, grace_sec=1.0))
+                except BaseException:
+                    pass
+                finally:
+                    if proc.returncode is None or has_live_group_members(proc.pid):
+                        force_kill_pgid_sync(proc.pid)
 
     async def list_models(
         self,
@@ -423,56 +585,21 @@ class OmpJobManager:
         omp_bin = self._omp_bin()
         env = self._child_env(omp_bin)
 
-        spawned: list[asyncio.subprocess.Process] = []
-        try:
-            models_proc = await asyncio.create_subprocess_exec(
-                omp_bin,
-                "models",
-                "--json",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-                start_new_session=True,
-            )
-            spawned.append(models_proc)
-            cfg_proc = await asyncio.create_subprocess_exec(
-                omp_bin,
-                "config",
-                "list",
-                "--scope",
-                "global",
-                "--json",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-                start_new_session=True,
-            )
-            spawned.append(cfg_proc)
-            (m_out, m_err), (c_out, _) = await asyncio.gather(
-                models_proc.communicate(),
-                cfg_proc.communicate(),
-            )
-        except BaseException:
-            try:
-                await asyncio.shield(
-                    asyncio.gather(
-                        *(terminate_pgid(p.pid, proc=p, grace_sec=1.0) for p in spawned),
-                        return_exceptions=True,
-                    )
-                )
-            finally:
-                for p in spawned:
-                    if p.returncode is None or is_pgid_alive(p.pid):
-                        force_kill_pgid_sync(p.pid)
-            raise
+        (m_rc, m_out, m_err), (c_rc, c_out, _) = await asyncio.gather(
+            self._run_short_cli([omp_bin, "models", "--json"], env),
+            self._run_short_cli([omp_bin, "config", "list", "--scope", "global", "--json"], env),
+        )
 
-        if models_proc.returncode != 0:
+        if m_rc != 0:
             raise RuntimeError(
-                f"omp models --json failed (exit {models_proc.returncode}): "
+                f"omp models --json failed (exit {m_rc}): "
                 f"{m_err.decode('utf-8', 'replace').strip()}"
             )
 
-        raw_models = json.loads(m_out.decode("utf-8")).get("models", [])
+        try:
+            raw_models = json.loads(m_out.decode("utf-8", errors="replace")).get("models", [])
+        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+            raise RuntimeError(f"omp models --json returned invalid JSON: {exc}") from exc
         provider_counts: dict[str, int] = {}
         for m in raw_models:
             prov = str(m.get("provider") or "unknown")
@@ -500,15 +627,15 @@ class OmpJobManager:
             )
 
         configured: dict[str, Any] = {}
-        if cfg_proc.returncode == 0 and c_out:
+        if c_rc == 0 and c_out:
             try:
-                cfg_data = json.loads(c_out.decode("utf-8"))
+                cfg_data = json.loads(c_out.decode("utf-8", errors="replace"))
                 if isinstance(cfg_data, dict):
                     for key in ("modelRoles", "defaultThinkingLevel", "modelProviderOrder"):
                         entry = cfg_data.get(key)
                         if isinstance(entry, dict) and "value" in entry:
                             configured[key] = entry["value"]
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 pass
 
         capped_limit = max(1, min(limit, 100))
@@ -621,6 +748,8 @@ class OmpJobManager:
         add_dirs: list[str] | None = None,
     ) -> dict[str, Any]:
         """Spawn a non-blocking omp job and return its handle immediately."""
+        if self._shutting_down:
+            raise RuntimeError("OmpJobManager is shutting down; refusing new jobs.")
         if not prompt or not prompt.strip():
             raise ValueError("prompt must be non-empty.")
         cwd_path = self._validate_common(
@@ -633,13 +762,16 @@ class OmpJobManager:
         )
 
         omp_bin = self._omp_bin()
-        job_id = f"omp-{uuid.uuid4().hex[:10]}"
+        job_id = f"omp-{uuid.uuid4().hex[:16]}"
         session_id = str(uuid.uuid4())
         if not self._reservations.try_acquire(session_id):
             raise ValueError(f"Session '{session_id}' already has an active job.")
+        job_dir_fd: int | None = None
         session_fd: int | None = None
         try:
-            job_dir, session_dir, session_fd = self._create_job_dirs(job_id, create_session=True)
+            job_dir, session_dir, job_dir_fd, session_fd = self._create_job_dirs(
+                job_id, create_session=True
+            )
             norm_add_dirs = list(add_dirs) if add_dirs else None
             pinned_session_arg: str | Path = (
                 f"/proc/self/fd/{session_fd}"
@@ -668,6 +800,11 @@ class OmpJobManager:
                     os.close(session_fd)
                 except OSError:
                     pass
+            if job_dir_fd is not None:
+                try:
+                    os.close(job_dir_fd)
+                except OSError:
+                    pass
             self._reservations.release(session_id)
             raise
         return await self._launch_job(
@@ -677,6 +814,7 @@ class OmpJobManager:
             job_id=job_id,
             session_id=session_id,
             job_dir=job_dir,
+            job_dir_fd=job_dir_fd,
             session_dir=session_dir,
             session_fd=session_fd,
             cwd=str(cwd_path),
@@ -704,6 +842,8 @@ class OmpJobManager:
         max_cost_usd: float | None = None,
     ) -> dict[str, Any]:
         """Continue or recover a prior omp session via non-interactive `--resume`."""
+        if self._shutting_down:
+            raise RuntimeError("OmpJobManager is shutting down; refusing resume.")
         if mode not in ("continue", "restore"):
             raise ValueError("mode must be 'continue' or 'restore'.")
         if mode == "continue" and (not prompt or not prompt.strip()):
@@ -755,6 +895,7 @@ class OmpJobManager:
                 f"Session '{session_id}' already has an active job; wait or cancel it first."
             )
 
+        job_dir_fd: int | None = None
         session_fd: int | None = None
         try:
             conflict = self._find_active_job_for_session(session_id)
@@ -765,8 +906,8 @@ class OmpJobManager:
                 )
             session_dir, session_fd = self._open_pinned_session_dir_fd(raw_session_dir)
             omp_bin = self._omp_bin()
-            new_job_id = f"omp-{uuid.uuid4().hex[:10]}"
-            new_job_dir, _, _ = self._create_job_dirs(new_job_id, create_session=False)
+            new_job_id = f"omp-{uuid.uuid4().hex[:16]}"
+            new_job_dir, _, job_dir_fd, _ = self._create_job_dirs(new_job_id, create_session=False)
             pinned_session_arg: str | Path = (
                 f"/proc/self/fd/{session_fd}" if supports_proc_self_fd() else session_dir
             )
@@ -792,6 +933,11 @@ class OmpJobManager:
                     os.close(session_fd)
                 except OSError:
                     pass
+            if job_dir_fd is not None:
+                try:
+                    os.close(job_dir_fd)
+                except OSError:
+                    pass
             self._reservations.release(session_id)
             raise
 
@@ -802,6 +948,7 @@ class OmpJobManager:
             job_id=new_job_id,
             session_id=session_id,
             job_dir=new_job_dir,
+            job_dir_fd=job_dir_fd,
             session_dir=session_dir,
             session_fd=session_fd,
             cwd=str(cwd_path),
@@ -827,6 +974,7 @@ class OmpJobManager:
         job_id: str,
         session_id: str,
         job_dir: Path,
+        job_dir_fd: int | None = None,
         session_dir: Path,
         session_fd: int | None = None,
         cwd: str,
@@ -842,8 +990,13 @@ class OmpJobManager:
         idle_timeout_sec: int,
         parent_job_id: str | None = None,
     ) -> dict[str, Any]:
+        self._inflight_launches += 1
+        self._launches_drained.clear()
         proc: asyncio.subprocess.Process | None = None
+        job: OmpJob | None = None
         try:
+            if self._shutting_down:
+                raise RuntimeError("OmpJobManager is shutting down; refusing launch.")
             pass_fds: tuple[int, ...] = (
                 (session_fd,) if (session_fd is not None and supports_proc_self_fd()) else ()
             )
@@ -866,13 +1019,17 @@ class OmpJobManager:
                     except OSError:
                         pass
                     session_fd = None
+            if self._shutting_down:
+                raise RuntimeError("OmpJobManager is shutting down; terminating newly spawned job.")
             now = time.time()
+            now_mono = time.monotonic()
             job = OmpJob(
                 job_id=job_id,
                 parent_job_id=parent_job_id,
                 session_id=session_id,
                 state_root=self._root_ref(),
                 job_dir=job_dir,
+                job_dir_fd=job_dir_fd,
                 session_dir=session_dir,
                 cwd=cwd,
                 requested_model=model,
@@ -889,18 +1046,66 @@ class OmpJobManager:
                 proc_start_time=get_proc_start_time(proc.pid),
                 started_at=now,
                 last_activity_at=now,
+                last_activity_mono=now_mono,
                 proc=proc,
             )
+            job_dir_fd = None  # Ownership transferred to OmpJob
             job.telemetry.session_id = session_id
             self._jobs[job_id] = job
             job.persist(force=True)
             job.supervisor_task = asyncio.create_task(self._supervise_job(job, prompt=prompt))
+
+            def _on_supervisor_done(_t: asyncio.Task[None], j: OmpJob = job) -> None:
+                if j.done_event.is_set():
+                    return
+                if j.proc is not None and (j.proc.returncode is None or has_live_group_members(j.proc.pid)):
+                    force_kill_pgid_sync(j.proc.pid)
+                j.terminated = not has_live_group_members(j.pid or 0)
+                if j.state == "running":
+                    j.state = "failed"
+                    j.error = "Supervisor cancelled before starting."
+                    j.finished_at = time.time()
+                j.close_dir_fd()
+                self._reservations.release(j.session_id)
+                j.done_event.set()
+
+            job.supervisor_task.add_done_callback(_on_supervisor_done)
         except BaseException:
             self._jobs.pop(job_id, None)
-            self._reservations.release(session_id)
+            if session_fd is not None:
+                try:
+                    os.close(session_fd)
+                except OSError:
+                    pass
+            # Terminate child FIRST before releasing cross-process reservation!
             if proc is not None:
-                await terminate_pgid(proc.pid, proc=proc, grace_sec=1.0)
+                try:
+                    await asyncio.shield(terminate_pgid(proc.pid, proc=proc, grace_sec=1.0))
+                except BaseException:
+                    pass
+                finally:
+                    if proc.returncode is None or has_live_group_members(proc.pid):
+                        force_kill_pgid_sync(proc.pid)
+            else:
+                try:
+                    await asyncio.shield(
+                        terminate_stray_job_processes(job_id, self._state_id, grace_sec=1.0)
+                    )
+                except BaseException:
+                    pass
+            if job is not None:
+                job.close_dir_fd()
+            if job_dir_fd is not None:
+                try:
+                    os.close(job_dir_fd)
+                except OSError:
+                    pass
+            self._reservations.release(session_id)
             raise
+        finally:
+            self._inflight_launches -= 1
+            if self._inflight_launches == 0:
+                self._launches_drained.set()
 
         return {
             "job_id": job.job_id,
@@ -917,11 +1122,28 @@ class OmpJobManager:
         }
 
     def _ensure_terminate_task(self, job: OmpJob) -> asyncio.Task[None]:
+        if job.terminated:
+            async def _noop() -> None:
+                return None
+
+            return asyncio.create_task(_noop())
         if job.terminate_task is None or job.terminate_task.done():
             pgid = job.pid or 0
-            job.terminate_task = asyncio.create_task(
-                terminate_pgid(pgid, proc=job.proc, grace_sec=self.cancel_grace_sec)
-            )
+            if job.proc is not None and job.proc.returncode is None:
+                job.terminate_task = asyncio.create_task(
+                    terminate_pgid(pgid, proc=job.proc, grace_sec=self.cancel_grace_sec)
+                )
+            else:
+                async def _verified_cleanup() -> None:
+                    await terminate_verified_orphan_group(
+                        pgid,
+                        job.proc_start_time,
+                        job_id=job.job_id,
+                        state_id=self._state_id,
+                        grace_sec=self.cancel_grace_sec,
+                    )
+
+                job.terminate_task = asyncio.create_task(_verified_cleanup())
         return job.terminate_task
 
     async def _supervise_job(self, job: OmpJob, *, prompt: str | None) -> None:
@@ -932,15 +1154,20 @@ class OmpJobManager:
             maxsize=PROGRESS_QUEUE_MAXSIZE
         )
         progress_stopping = False
-        oversized_after_final_text = False
+        oversized_msg_after_final_text = False
+        oversized_agent_end_after_final_text = False
 
         def touch_activity() -> None:
             job.last_activity_at = time.time()
+            job.last_activity_mono = time.monotonic()
 
         def mark_oversized(prefix: bytes) -> None:
-            nonlocal oversized_after_final_text
-            if any(needle in prefix for needle in OMP_TEXT_NEEDLES):
-                oversized_after_final_text = True
+            nonlocal oversized_msg_after_final_text, oversized_agent_end_after_final_text
+            kind = _classify_omp_oversized_prefix(prefix)
+            if kind == "message_end":
+                oversized_msg_after_final_text = True
+            elif kind == "agent_end":
+                oversized_agent_end_after_final_text = True
 
         def mark_spool_error(_exc: OSError) -> None:
             job.spool_complete = False
@@ -1002,72 +1229,82 @@ class OmpJobManager:
                     pass
 
         async def read_stdout() -> None:
-            nonlocal oversized_after_final_text
-            with open_job_dir_fd(self._root_ref(), job.job_id, "omp") as dir_fd:
-                raw_f = open_artifact_append(dir_fd, "events.jsonl") if dir_fd is not None else None
-                if raw_f is None:
-                    job.spool_complete = False
-                try:
-                    async for line in iter_stream_lines(
-                        proc.stdout,
-                        raw_file=raw_f,
-                        on_activity=touch_activity,
-                        on_oversized_line=mark_oversized,
-                        on_write_error=mark_spool_error,
-                        max_line_bytes=DEFAULT_STREAM_LIMIT,
-                        split_cr=False,
-                    ):
-                        text = line.decode("utf-8", errors="replace").strip()
-                        if not text:
-                            continue
-                        try:
-                            ev = json.loads(text)
-                        except json.JSONDecodeError:
-                            continue
-                        if not isinstance(ev, dict):
-                            continue
+            nonlocal oversized_msg_after_final_text, oversized_agent_end_after_final_text
+            raw_f = None
+            if job.job_dir_fd is not None:
+                raw_f = open_artifact_append(job.job_dir_fd, "events.jsonl")
+            else:
+                with open_job_dir_fd(self._root_ref(), job.job_id, "omp") as dir_fd:
+                    raw_f = open_artifact_append(dir_fd, "events.jsonl") if dir_fd is not None else None
+            if raw_f is None:
+                job.spool_complete = False
+            try:
+                async for line in iter_stream_lines(
+                    proc.stdout,
+                    raw_file=raw_f,
+                    on_activity=touch_activity,
+                    on_oversized_line=mark_oversized,
+                    on_write_error=mark_spool_error,
+                    max_line_bytes=DEFAULT_STREAM_LIMIT,
+                    split_cr=False,
+                ):
+                    text = line.decode("utf-8", errors="replace").strip()
+                    if not text:
+                        continue
+                    try:
+                        ev = json.loads(text)
+                    except (json.JSONDecodeError, ValueError, RecursionError):
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
 
-                        ev_type = ev.get("type")
-                        milestone = job.telemetry.apply_event(
-                            ev, now=time.time(), started_at=job.started_at
-                        )
-                        if ev_type == "agent_end" and extract_final_text(ev.get("messages")):
-                            oversized_after_final_text = False
-                        elif ev_type == "message_end":
-                            msg = ev.get("message")
-                            if (
-                                isinstance(msg, dict)
-                                and msg.get("role") == "assistant"
-                                and extract_text_from_content(msg.get("content"))
-                            ):
-                                oversized_after_final_text = False
-                        if milestone:
-                            try:
-                                job.persist(force=False)
-                            except OSError:
-                                pass
-                            enqueue_progress(milestone)
-                finally:
-                    if raw_f is not None:
-                        raw_f.close()
+                    ev_type = ev.get("type")
+                    milestone = job.telemetry.apply_event(
+                        ev, now=time.time(), started_at=job.started_at
+                    )
+                    if ev_type == "agent_end" and extract_final_text(ev.get("messages")):
+                        oversized_msg_after_final_text = False
+                        oversized_agent_end_after_final_text = False
+                    elif ev_type == "message_end":
+                        msg = ev.get("message")
+                        if (
+                            isinstance(msg, dict)
+                            and msg.get("role") == "assistant"
+                            and extract_text_from_content(msg.get("content"))
+                        ):
+                            oversized_msg_after_final_text = False
+                            oversized_agent_end_after_final_text = False
+                    if milestone:
+                        try:
+                            job.persist(force=False)
+                        except OSError:
+                            pass
+                        enqueue_progress(milestone)
+            finally:
+                if raw_f is not None:
+                    raw_f.close()
 
         async def read_stderr() -> None:
-            with open_job_dir_fd(self._root_ref(), job.job_id, "omp") as dir_fd:
-                err_f = open_artifact_append(dir_fd, "stderr.log") if dir_fd is not None else None
-                try:
-                    async for line in iter_stream_lines(
-                        proc.stderr,
-                        raw_file=err_f,
-                        on_activity=touch_activity,
-                        max_line_bytes=STDERR_MAX_LINE_BYTES,
-                        split_cr=True,
-                    ):
-                        decoded = line.decode("utf-8", errors="replace").strip()
-                        if decoded:
-                            job.stderr_tail.append(decoded[:300])
-                finally:
-                    if err_f is not None:
-                        err_f.close()
+            err_f = None
+            if job.job_dir_fd is not None:
+                err_f = open_artifact_append(job.job_dir_fd, "stderr.log")
+            else:
+                with open_job_dir_fd(self._root_ref(), job.job_id, "omp") as dir_fd:
+                    err_f = open_artifact_append(dir_fd, "stderr.log") if dir_fd is not None else None
+            try:
+                async for line in iter_stream_lines(
+                    proc.stderr,
+                    raw_file=err_f,
+                    on_activity=touch_activity,
+                    max_line_bytes=STDERR_MAX_LINE_BYTES,
+                    split_cr=True,
+                ):
+                    decoded = line.decode("utf-8", errors="replace").strip()
+                    if decoded:
+                        job.stderr_tail.append(decoded[:300])
+            finally:
+                if err_f is not None:
+                    err_f.close()
 
         async def idle_watchdog() -> None:
             while proc.returncode is None and job.state == "running":
@@ -1076,7 +1313,7 @@ class OmpJobManager:
                     break
                 if job.idle_timeout_sec <= 0:
                     continue
-                idle_sec = time.time() - job.last_activity_at
+                idle_sec = time.monotonic() - job.last_activity_mono
                 if idle_sec >= job.idle_timeout_sec:
                     job.state = "stalled"
                     job.error = (
@@ -1105,6 +1342,9 @@ class OmpJobManager:
                     pgid,
                     proc,
                     [stdout_task, stderr_task],
+                    leader_start_time=job.proc_start_time,
+                    job_id=job.job_id,
+                    state_id=self._state_id,
                     eof_grace_sec=self.reader_eof_grace_sec,
                     kill_grace_sec=min(1.0, self.cancel_grace_sec),
                 )
@@ -1119,31 +1359,47 @@ class OmpJobManager:
             job.finished_at = time.time()
             job.terminated = group_gone
 
-            # Only replay spool when live answer is missing, OR a later assistant/agent_end
-            # line overflowed AND the spool is complete (never let partial spool overwrite live answer).
+            # Only replay spool when live answer is missing, OR a later assistant message_end /
+            # agent_end overflowed AND the spool is complete.
+            # If live final_text was already captured from assistant message_end and ONLY
+            # agent_end overflowed (e.g. bulky tool messages), preserve live final_text!
             unrecovered_oversized = False
-            need_replay = (not job.telemetry.final_text) or (
-                oversized_after_final_text and job.spool_complete
+            has_live_text = bool(job.telemetry.final_text)
+            need_replay = (not has_live_text) or (
+                (oversized_msg_after_final_text or oversized_agent_end_after_final_text)
+                and job.spool_complete
             )
             if exit_code == 0 and need_replay:
-                recovered, skipped_oversized = await _recover_text_from_omp_events_async(
-                    self._root_ref(), job.job_id
+                recovered, skipped_msg, skipped_agent_end = await self._recover_events_async(
+                    job.job_id, pinned_dir_fd=job.job_dir_fd
                 )
-                if oversized_after_final_text and skipped_oversized:
+                if oversized_msg_after_final_text and (skipped_msg or not recovered):
+                    unrecovered_oversized = True
+                    job.telemetry.final_text = ""
+                elif oversized_agent_end_after_final_text and not has_live_text and (
+                    skipped_agent_end or not recovered
+                ):
                     unrecovered_oversized = True
                     job.telemetry.final_text = ""
                 elif recovered:
                     job.telemetry.final_text = recovered
-            elif exit_code == 0 and oversized_after_final_text and not job.spool_complete:
+            elif exit_code == 0 and not job.spool_complete and (
+                oversized_msg_after_final_text
+                or (oversized_agent_end_after_final_text and not has_live_text)
+            ):
                 unrecovered_oversized = True
                 job.telemetry.final_text = ""
 
             if job.telemetry.final_text and not unrecovered_oversized:
+                job.telemetry.final_text = sanitize_utf8_text(job.telemetry.final_text)
                 try:
-                    with open_job_dir_fd(self._root_ref(), job.job_id, "omp") as dir_fd:
-                        if dir_fd is None:
-                            raise OSError(f"Validated job directory unavailable: {job.job_dir}")
-                        atomic_write_artifact_text(dir_fd, "final.txt", job.telemetry.final_text)
+                    if job.job_dir_fd is not None:
+                        atomic_write_artifact_text(job.job_dir_fd, "final.txt", job.telemetry.final_text)
+                    else:
+                        with open_job_dir_fd(self._root_ref(), job.job_id, "omp") as dir_fd:
+                            if dir_fd is None:
+                                raise OSError(f"Validated job directory unavailable: {job.job_dir}")
+                            atomic_write_artifact_text(dir_fd, "final.txt", job.telemetry.final_text)
                     job.final_text_saved = True
                 except OSError as exc:
                     job.error = job.error or f"Warning: failed to write final.txt ({exc})"
@@ -1177,13 +1433,59 @@ class OmpJobManager:
                     else f"Warning: failed to persist meta.json ({exc})"
                 )
         except BaseException as exc:
+            stop_progress_queue()
+            close_subprocess_read_pipes(proc)
+            for t in (watchdog_task, stdin_task, stdout_task, stderr_task, progress_task):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(
+                watchdog_task, stdin_task, stdout_task, stderr_task, progress_task, return_exceptions=True
+            )
+            if proc.returncode is None:
+                try:
+                    await asyncio.shield(
+                        terminate_pgid(pgid, proc=proc, grace_sec=min(1.0, self.cancel_grace_sec))
+                    )
+                except BaseException:
+                    pass
+                finally:
+                    if proc.returncode is None or has_live_group_members(pgid):
+                        force_kill_pgid_sync(pgid)
+            elif not job.terminated:
+                try:
+                    await asyncio.shield(
+                        terminate_verified_orphan_group(
+                            pgid,
+                            job.proc_start_time,
+                            job_id=job.job_id,
+                            state_id=self._state_id,
+                            grace_sec=min(1.0, self.cancel_grace_sec),
+                        )
+                    )
+                except BaseException:
+                    pass
+            if job.proc_start_time is not None and has_linux_proc():
+                job.terminated = not bool(find_live_group_pids(pgid, job.proc_start_time))
+            else:
+                job.terminated = not has_live_group_members(pgid)
             if job.state == "running":
                 job.state = "failed"
                 job.error = f"Supervisor aborted: {exc}"
                 job.finished_at = time.time()
-                job.terminated = not is_group_live(pgid)
+            try:
+                job.persist(force=True)
+                job.persisted_terminal = True
+            except OSError:
+                pass
             raise
         finally:
+            if (
+                job.persisted_terminal
+                and job.terminated
+                and (not job.telemetry.final_text or job.final_text_saved)
+                and not self._replay_tasks
+            ):
+                job.close_dir_fd()
             self._reservations.release(job.session_id)
             if job.telemetry.session_id and job.telemetry.session_id != job.session_id:
                 self._reservations.release(job.telemetry.session_id)
@@ -1193,7 +1495,9 @@ class OmpJobManager:
     def _load_job_meta(self, job_id: str) -> dict[str, Any] | None:
         """Read-only lookup of job metadata (in-memory first, then pinned dir_fd without mutating files)."""
         if job_id in self._jobs:
-            return self._jobs[job_id].to_meta()
+            job = self._jobs[job_id]
+            self._maybe_retry_terminal_persist(job)
+            return job.to_meta()
         retained = self._unpersisted_orphan_meta.get(job_id)
         if retained is not None:
             # Retry persisting any previously failed orphan-cancel metadata write when volume recovers
@@ -1214,7 +1518,7 @@ class OmpJobManager:
             return None
         try:
             meta = json.loads(raw)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError, RecursionError):
             return None
         if not isinstance(meta, dict):
             return None
@@ -1231,11 +1535,35 @@ class OmpJobManager:
         )
         if is_unterminated:
             owner_alive = is_same_process(meta.get("owner_pid"), meta.get("owner_start_time"))
+            pgid = int(meta.get("pid") or 0)
             if owner_alive:
-                if meta.get("state") != "running":
+                if state == "running":
+                    pass
+                elif state in TERMINAL_STATES and meta.get("finished_at") is not None:
+                    # Owner finished the job with terminated=False (surviving descendant).
+                    # Only block if group members are actually still alive!
+                    verified_pids = find_verified_group_pids(
+                        pgid, meta.get("proc_start_time"), job_id=job_id, state_id=self._state_id
+                    )
+                    if verified_pids:
+                        meta["state"] = "orphaned"
+                        meta["error"] = (
+                            meta.get("error")
+                            or f"Surviving verified child group pid={pgid} is still alive after job finished. "
+                            f"Call omp_cancel(job_id='{job_id}') to terminate it."
+                        )
+                    elif is_unverified_legacy_group_live(
+                        pgid, meta.get("proc_start_time"), meta.get("launch_provenance")
+                    ):
+                        meta["state"] = "orphaned_unverified"
+                        meta["error"] = (
+                            meta.get("error")
+                            or f"Unverified child group pid={pgid} is still alive after job finished; "
+                            f"blocking resume without sending automatic signals."
+                        )
+                else:
                     meta["state"] = "running"
             else:
-                pgid = int(meta.get("pid") or 0)
                 verified_pids = find_verified_group_pids(
                     pgid, meta.get("proc_start_time"), job_id=job_id, state_id=self._state_id
                 )
@@ -1268,6 +1596,7 @@ class OmpJobManager:
     def _format_terminal_result(
         self, meta: dict[str, Any], final_text: str, source_path: Path | None
     ) -> dict[str, Any]:
+        final_text = sanitize_utf8_text(final_text)
         truncated = False
         inline_text = final_text
         # Only truncate when a complete durable copy is actually saved on disk
@@ -1324,13 +1653,20 @@ class OmpJobManager:
             finally:
                 if progress_cb is not None and progress_cb in job.progress_callbacks:
                     job.progress_callbacks.remove(progress_cb)
+            self._maybe_retry_terminal_persist(job)
             source: Path | None = None
-            with open_job_dir_fd(self._root_ref(), job_id, "omp") as dir_fd:
-                if dir_fd is not None:
-                    if job.final_text_saved:
-                        source = verify_artifact_path_matches_fd(dir_fd, "final.txt", job.final_text_path)
-                    elif job.spool_complete:
-                        source = verify_artifact_path_matches_fd(dir_fd, "events.jsonl", job.events_path)
+            if job.job_dir_fd is not None:
+                if job.final_text_saved:
+                    source = verify_artifact_path_matches_fd(job.job_dir_fd, "final.txt", job.final_text_path)
+                elif job.spool_complete:
+                    source = verify_artifact_path_matches_fd(job.job_dir_fd, "events.jsonl", job.events_path)
+            else:
+                with open_job_dir_fd(self._root_ref(), job_id, "omp") as dir_fd:
+                    if dir_fd is not None:
+                        if job.final_text_saved:
+                            source = verify_artifact_path_matches_fd(dir_fd, "final.txt", job.final_text_path)
+                        elif job.spool_complete:
+                            source = verify_artifact_path_matches_fd(dir_fd, "events.jsonl", job.events_path)
             return self._format_terminal_result(job.to_meta(), job.telemetry.final_text, source)
 
         meta = self._load_job_meta(job_id)
@@ -1360,8 +1696,8 @@ class OmpJobManager:
                 if final_text:
                     source_path = verify_artifact_path_matches_fd(dir_fd, "final.txt", job_dir / "final.txt")
         if not final_text:
-            recovered, skipped_oversized = await _recover_text_from_omp_events_async(self._root_ref(), job_id)
-            if skipped_oversized:
+            recovered, skipped_msg, skipped_agent_end = await self._recover_events_async(job_id)
+            if skipped_msg or (skipped_agent_end and not recovered):
                 meta = dict(meta)
                 meta["state"] = "failed"
                 meta["error"] = (
@@ -1411,7 +1747,8 @@ class OmpJobManager:
 
         summaries: list[dict[str, Any]] = []
         seen: set[str] = set()
-        for jid, job in self._jobs.items():
+        for jid, job in list(self._jobs.items()):
+            self._maybe_retry_terminal_persist(job)
             seen.add(jid)
             m = job.to_meta()
             tel = m["telemetry"]
@@ -1573,13 +1910,71 @@ class OmpJobManager:
             }
 
         if job.done_event.is_set() and job.state in TERMINAL_STATES:
+            if job.terminated:
+                self._maybe_retry_terminal_persist(job)
+                return {
+                    "job_id": job_id,
+                    "state": job.state,
+                    "terminated": True,
+                    "message": f"Job already finished with state '{job.state}'.",
+                }
+            # Surviving descendant left terminated=False: retry pidfd-verified group cleanup
+            pgid = job.pid or 0
+            outcome, remaining = await terminate_verified_orphan_group(
+                pgid,
+                job.proc_start_time,
+                job_id=job.job_id,
+                state_id=self._state_id,
+                grace_sec=self.cancel_grace_sec,
+            )
+            if outcome in ("terminated", "already_exited"):
+                job.terminated = True
+                try:
+                    job.persist(force=True)
+                    job.persisted_terminal = True
+                    if not job.telemetry.final_text or job.final_text_saved:
+                        job.close_dir_fd()
+                except OSError:
+                    job.persisted_terminal = False
+                self._evict_old_terminal_jobs()
+                return {
+                    "job_id": job.job_id,
+                    "session_id": job.session_id,
+                    "state": job.state,
+                    "terminated": True,
+                    "message": "Cleaned up surviving child process group.",
+                }
+            if outcome == "still_alive":
+                return {
+                    "job_id": job.job_id,
+                    "session_id": job.session_id,
+                    "state": "orphaned",
+                    "terminated": False,
+                    "remaining_pids": remaining,
+                    "error": f"Failed to terminate verified surviving PIDs: {remaining}",
+                }
             return {
-                "job_id": job_id,
-                "state": job.state,
-                "message": f"Job already finished with state '{job.state}'.",
+                "job_id": job.job_id,
+                "session_id": job.session_id,
+                "state": "orphaned_unverified",
+                "terminated": False,
+                "remaining_pids": remaining,
+                "error": f"Unverified group members remain alive in pgid={pgid}: {remaining}; refusing automatic signals.",
             }
 
-        if job.state == "running":
+        # If process group already exited & drained (e.g. post-exit replay in flight), never
+        # signal the retired PGID and never clobber an exit_code==0 run to "cancelled".
+        if job.terminated:
+            await job.done_event.wait()
+            return {
+                "job_id": job.job_id,
+                "session_id": job.session_id,
+                "state": job.state,
+                "terminated": job.terminated,
+                "elapsed_sec": round(max(0.0, (job.finished_at or time.time()) - job.started_at), 1),
+            }
+
+        if job.state == "running" and job.exit_code is None:
             job.state = "cancelled"
             job.error = "Cancelled by caller. Session preserved for omp_resume."
             try:
@@ -1598,31 +1993,66 @@ class OmpJobManager:
         }
 
     async def shutdown(self) -> None:
-        """Terminate any still-running, terminating, or orphan-cancel tasks when the MCP server exits."""
-        active = [
-            j
-            for j in self._jobs.values()
-            if (j.supervisor_task is not None and not j.supervisor_task.done())
-            or (j.terminate_task is not None and not j.terminate_task.done())
-        ]
-        term_tasks: list[asyncio.Task[Any]] = []
-        for job in active:
-            if job.state == "running":
-                job.state = "cancelled"
-                job.error = "MCP server shut down while job was running. Session preserved for omp_resume."
-                try:
-                    job.persist(force=True)
-                except OSError:
-                    pass
-            term_tasks.append(self._ensure_terminate_task(job))
+        """Terminate all active/unterminated jobs, drain launches & replays, and release resources."""
+        self._shutting_down = True
+        await self._launches_drained.wait()
 
-        orphan_tasks = [t for t in self._orphan_cancel_tasks.values() if not t.done()]
-        if term_tasks or orphan_tasks:
-            await asyncio.gather(*term_tasks, *orphan_tasks, return_exceptions=True)
-        if active:
-            await asyncio.gather(
-                *(j.supervisor_task for j in active if j.supervisor_task is not None),
-                return_exceptions=True,
-            )
+        for _ in range(3):
+            active = [
+                j
+                for j in self._jobs.values()
+                if (j.supervisor_task is not None and not j.supervisor_task.done())
+                or (j.terminate_task is not None and not j.terminate_task.done())
+                or (not j.terminated)
+            ]
+            orphan_tasks = [t for t in self._orphan_cancel_tasks.values() if not t.done()]
+            if not active and not orphan_tasks:
+                break
+            term_tasks: list[asyncio.Task[Any]] = []
+            for job in active:
+                if job.state == "running" and not job.terminated and job.exit_code is None:
+                    job.state = "cancelled"
+                    job.error = "MCP server shut down while job was running. Session preserved for omp_resume."
+                    try:
+                        job.persist(force=True)
+                    except OSError:
+                        pass
+                if not job.terminated:
+                    term_tasks.append(self._ensure_terminate_task(job))
+
+            if term_tasks or orphan_tasks:
+                await asyncio.gather(*term_tasks, *orphan_tasks, return_exceptions=True)
+            sup_tasks = [
+                j.supervisor_task
+                for j in active
+                if j.supervisor_task is not None and not j.supervisor_task.done()
+            ]
+            if sup_tasks:
+                await asyncio.gather(*sup_tasks, return_exceptions=True)
+            for job in active:
+                if not job.terminated and job.done_event.is_set() and job.pid:
+                    alive = (
+                        bool(find_live_group_pids(job.pid, job.proc_start_time))
+                        if (job.proc_start_time is not None and has_linux_proc())
+                        else has_live_group_members(job.pid)
+                    )
+                    if not alive:
+                        job.terminated = True
+                        try:
+                            job.persist(force=True)
+                            job.persisted_terminal = True
+                        except OSError:
+                            pass
+            if not any(
+                (j.supervisor_task is not None and not j.supervisor_task.done())
+                or (j.terminate_task is not None and not j.terminate_task.done())
+                for j in self._jobs.values()
+            ) and not any(not t.done() for t in self._orphan_cancel_tasks.values()):
+                break
+
+        if self._replay_tasks:
+            await asyncio.gather(*list(self._replay_tasks), return_exceptions=True)
+        for job in self._jobs.values():
+            job.close_dir_fd()
         self._reservations.close()
         self._close_state_root_fd()

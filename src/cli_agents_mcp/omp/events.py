@@ -56,12 +56,19 @@ def _collect_paths_from_details(details: Any) -> tuple[bool, list[str]]:
         return True, []
     found: list[str] = []
     saw_list = False
-    for key in ("changedFiles", "files", "fileChanges", "paths"):
+    for key in ("changedFiles", "files", "fileChanges", "paths", "perFileResults"):
         vals = details.get(key)
         if isinstance(vals, list):
             saw_list = True
             for v in vals:
-                p = v if isinstance(v, str) else (v.get("path") if isinstance(v, dict) else None)
+                if isinstance(v, str):
+                    p = v
+                elif isinstance(v, dict):
+                    if v.get("applied") is False or v.get("success") is False or v.get("error"):
+                        continue
+                    p = v.get("path") or v.get("file") or v.get("filePath")
+                else:
+                    p = None
                 if isinstance(p, str) and p and p not in found:
                     found.append(p)
         elif isinstance(vals, str) and vals:
@@ -311,9 +318,17 @@ class OmpTelemetry:
             call_id = str(ev.get("toolCallId") or "")
             tool_name = str(ev.get("toolName") or "tool")
             active = self.active_tools.pop(call_id, None)
+            if active is None:
+                self.tool_calls_count += 1
             dur = (now - active.started_at) if active else 0.0
             is_error = bool(ev.get("isError"))
-            if not is_error:
+            if tool_name == "bash":
+                # Each inner toolCommand carries its own exitCode/mode, so successful inner
+                # dispatches (e.g. `resolve` apply) still count even if a later shell command failed.
+                for p in _extract_paths_from_bash_tool_commands(ev.get("result")):
+                    if p not in self.touched_files:
+                        self.touched_files.append(p)
+            elif not is_error:
                 if tool_name in FILE_MUTATING_TOOLS:
                     authoritative, result_paths = _extract_paths_from_result(ev.get("result"))
                     paths_to_add = result_paths if authoritative else (active.mutated_paths if active else [])
@@ -323,10 +338,6 @@ class OmpTelemetry:
                 elif tool_name == "resolve":
                     _, result_paths = _extract_paths_from_result(ev.get("result"), is_resolve=True)
                     for p in result_paths:
-                        if p not in self.touched_files:
-                            self.touched_files.append(p)
-                elif tool_name == "bash":
-                    for p in _extract_paths_from_bash_tool_commands(ev.get("result")):
                         if p not in self.touched_files:
                             self.touched_files.append(p)
             status = "err" if is_error else "ok"

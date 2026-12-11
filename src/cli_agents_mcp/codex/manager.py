@@ -34,12 +34,16 @@ from ..runtime import (
     binary_bin_dirs,
     build_child_env,
     cleanup_private_temp_dir,
+    close_subprocess_read_pipes,
     create_private_subdir_at,
     create_private_temp_dir,
     drain_readers_after_exit,
+    find_live_group_pids,
     find_verified_group_pids,
+    force_kill_pgid_sync,
     get_proc_start_time,
-    is_group_live,
+    has_linux_proc,
+    has_live_group_members,
     is_same_process,
     is_unverified_legacy_group_live,
     iter_matching_jsonl_file,
@@ -52,8 +56,11 @@ from ..runtime import (
     read_artifact_bytes,
     read_artifact_text,
     resolve_binary,
+    sanitize_utf8_text,
     state_id_from_fd,
+    state_tag_from_id,
     terminate_pgid,
+    terminate_stray_job_processes,
     terminate_verified_orphan_group,
     validate_job_id,
     verify_artifact_path_matches_fd,
@@ -64,7 +71,11 @@ from .events import CodexTelemetry
 VALID_REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 VALID_SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access")
 CODEX_THREAD_NEEDLES = (b'"thread.started"',)
-CODEX_TEXT_NEEDLES = (b'"agent_message"',)
+CODEX_TEXT_NEEDLES = (b'"item.completed"',)
+CODEX_EXCLUDE_HEADER_NEEDLES = (
+    b'"type":"command_execution"',
+    b'"type": "command_execution"',
+)
 ACTIVE_OR_ORPHAN_STATES = ("running", "orphaned", "orphaned_unverified")
 
 
@@ -100,7 +111,7 @@ def _recover_text_from_codex_events_open_file(fobj: IO[bytes]) -> tuple[str, boo
     last_text = ""
     skipped_oversized_after_last = False
 
-    def on_oversized_match() -> None:
+    def on_oversized_match(_prefix: bytes) -> None:
         nonlocal skipped_oversized_after_last
         skipped_oversized_after_last = True
 
@@ -108,6 +119,7 @@ def _recover_text_from_codex_events_open_file(fobj: IO[bytes]) -> tuple[str, boo
         fobj,
         CODEX_TEXT_NEEDLES,
         max_line_bytes=MAX_REPLAY_MATCH_LINE_BYTES,
+        exclude_header_needles=CODEX_EXCLUDE_HEADER_NEEDLES,
         on_oversized_match=on_oversized_match,
     ):
         if ev.get("type") == "item.completed":
@@ -120,9 +132,20 @@ def _recover_text_from_codex_events_open_file(fobj: IO[bytes]) -> tuple[str, boo
     return last_text, skipped_oversized_after_last
 
 
-async def _recover_text_from_codex_events_async(state_root: int | Path, job_id: str) -> tuple[str, bool]:
-    with open_job_dir_fd(state_root, job_id, "codex") as dir_fd:
-        ev_fd = open_regular_read_fd(dir_fd, "events.jsonl") if dir_fd is not None else None
+def _recover_text_from_codex_events_worker(
+    state_root: int | Path,
+    job_id: str,
+    cancelled: list[bool],
+    pinned_dir_fd: int | None = None,
+) -> tuple[str, bool]:
+    """Open events.jsonl only once executing in the worker thread (zero FDs held while queued)."""
+    if cancelled[0]:
+        return "", False
+    if pinned_dir_fd is not None:
+        ev_fd = open_regular_read_fd(pinned_dir_fd, "events.jsonl")
+    else:
+        with open_job_dir_fd(state_root, job_id, "codex") as dir_fd:
+            ev_fd = open_regular_read_fd(dir_fd, "events.jsonl") if dir_fd is not None else None
     if ev_fd is None:
         return "", False
     try:
@@ -133,8 +156,23 @@ async def _recover_text_from_codex_events_async(state_root: int | Path, job_id: 
         except OSError:
             pass
         raise
-    # Ownership of ev_fd now belongs strictly to fobj; worker's `with fobj:` closes it exactly once.
-    return await asyncio.to_thread(_recover_text_from_codex_events_open_file, fobj)
+    return _recover_text_from_codex_events_open_file(fobj)
+
+
+async def _recover_text_from_codex_events_async(
+    state_root: int | Path,
+    job_id: str,
+    *,
+    pinned_dir_fd: int | None = None,
+) -> tuple[str, bool]:
+    cancelled = [False]
+    try:
+        return await asyncio.to_thread(
+            _recover_text_from_codex_events_worker, state_root, job_id, cancelled, pinned_dir_fd
+        )
+    except BaseException:
+        cancelled[0] = True
+        raise
 
 
 def _choose_codex_final_text(last_msg_bytes: bytes, streamed: str) -> tuple[str, bool]:
@@ -142,9 +180,9 @@ def _choose_codex_final_text(last_msg_bytes: bytes, streamed: str) -> tuple[str,
 
     Returns (chosen_text, used_last_message). When streamed is non-empty, rejects
     last_msg_bytes if strict UTF-8 decoding fails (incomplete multibyte write) or if
-    it is a strict byte/text prefix of streamed.
+    it is a strict byte/text prefix of streamed. Sanitizes lone UTF-16 surrogates.
     """
-    b = streamed.strip()
+    b = sanitize_utf8_text(streamed).strip()
     if not last_msg_bytes:
         return b, False
     if b:
@@ -152,7 +190,7 @@ def _choose_codex_final_text(last_msg_bytes: bytes, streamed: str) -> tuple[str,
             decoded = last_msg_bytes.decode("utf-8")
         except UnicodeDecodeError:
             return b, False
-        a = decoded.strip()
+        a = sanitize_utf8_text(decoded).strip()
         if not a:
             return b, False
         b_bytes = b.encode("utf-8")
@@ -162,7 +200,7 @@ def _choose_codex_final_text(last_msg_bytes: bytes, streamed: str) -> tuple[str,
         ):
             return b, False
         return a, True
-    a = last_msg_bytes.decode("utf-8", errors="replace").strip()
+    a = sanitize_utf8_text(last_msg_bytes.decode("utf-8", errors="replace")).strip()
     return a, bool(a)
 
 
@@ -190,10 +228,13 @@ class CodexJob:
     error: str | None = None
     started_at: float = field(default_factory=time.time)
     last_activity_at: float = field(default_factory=time.time)
+    last_activity_mono: float = field(default_factory=time.monotonic)
     finished_at: float | None = None
     persisted_terminal: bool = False
     final_text_saved: bool = False
     spool_complete: bool = True
+    answer_in_events: bool = False
+    job_dir_fd: int | None = field(default=None, repr=False)
     out_tmp_dir: Path | None = field(default=None, repr=False)
     out_tmp_fd: int | None = field(default=None, repr=False)
     telemetry: CodexTelemetry = field(default_factory=CodexTelemetry)
@@ -205,6 +246,20 @@ class CodexJob:
     progress_callbacks: list[ProgressCallback] = field(default_factory=list, repr=False)
     progress_seq: int = 0
     _last_persist_at: float = 0.0
+
+    def close_dir_fd(self) -> None:
+        if self.job_dir_fd is not None:
+            try:
+                os.close(self.job_dir_fd)
+            except OSError:
+                pass
+            self.job_dir_fd = None
+
+    def __del__(self) -> None:
+        try:
+            self.close_dir_fd()
+        except Exception:
+            pass
 
     @property
     def events_path(self) -> Path:
@@ -244,7 +299,7 @@ class CodexJob:
             "last_activity_at": self.last_activity_at,
             "finished_at": self.finished_at,
             "elapsed_sec": round(max(0.0, end_ts - self.started_at), 1),
-            "idle_sec": round(max(0.0, ts - self.last_activity_at), 1)
+            "idle_sec": round(max(0.0, time.monotonic() - self.last_activity_mono), 1)
             if self.state == "running"
             else 0.0,
             "exit_code": self.exit_code,
@@ -265,6 +320,9 @@ class CodexJob:
         if not force and (now - self._last_persist_at) < 2.0:
             return
         self._last_persist_at = now
+        if self.job_dir_fd is not None:
+            atomic_write_artifact_json(self.job_dir_fd, "meta.json", self.to_meta(now))
+            return
         with open_job_dir_fd(self.state_root, self.job_id, "codex") as dir_fd:
             if dir_fd is None:
                 raise OSError(f"Validated job directory unavailable: {self.job_dir}")
@@ -309,6 +367,11 @@ class CodexJobManager:
             raise
         self._orphan_cancel_tasks: dict[str, asyncio.Task[dict[str, Any]]] = {}
         self._unpersisted_orphan_meta: dict[str, dict[str, Any]] = {}
+        self._shutting_down = False
+        self._inflight_launches = 0
+        self._launches_drained = asyncio.Event()
+        self._launches_drained.set()
+        self._replay_tasks: set[asyncio.Task[Any]] = set()
 
     def _close_state_root_fd(self) -> None:
         if self._state_root_fd is not None:
@@ -320,6 +383,8 @@ class CodexJobManager:
 
     def __del__(self) -> None:
         try:
+            for job in getattr(self, "_jobs", {}).values():
+                job.close_dir_fd()
             if hasattr(self, "_reservations"):
                 self._reservations.close()
             self._close_state_root_fd()
@@ -329,6 +394,41 @@ class CodexJobManager:
     def _root_ref(self) -> int | Path:
         return self._state_root_fd if self._state_root_fd is not None else self.state_dir
 
+    def _temp_dir_prefix(self, job_id: str) -> str:
+        return f"cli-agents-{job_id}-{state_tag_from_id(self._state_id)}-"
+
+    async def _recover_events_async(
+        self, job_id: str, *, pinned_dir_fd: int | None = None
+    ) -> tuple[str, bool]:
+        cancelled = [False]
+        task: asyncio.Task[tuple[str, bool]] = asyncio.create_task(
+            asyncio.to_thread(
+                _recover_text_from_codex_events_worker,
+                self._root_ref(),
+                job_id,
+                cancelled,
+                pinned_dir_fd,
+            )
+        )
+        self._replay_tasks.add(task)
+        task.add_done_callback(self._replay_tasks.discard)
+        try:
+            return await asyncio.shield(task)
+        except BaseException:
+            cancelled[0] = True
+            raise
+
+    def _maybe_retry_terminal_persist(self, job: CodexJob) -> None:
+        if job.state in TERMINAL_STATES and job.done_event.is_set() and not job.persisted_terminal:
+            try:
+                job.persist(force=True)
+                job.persisted_terminal = True
+                if job.terminated and (not job.telemetry.final_text or job.final_text_saved):
+                    job.close_dir_fd()
+                self._evict_old_terminal_jobs()
+            except OSError:
+                pass
+
     def _iter_disk_job_ids(self) -> list[str]:
         try:
             entries = os.listdir(self._state_root_fd if self._state_root_fd is not None else self.state_dir)
@@ -336,7 +436,7 @@ class CodexJobManager:
             return []
         return [name for name in entries if name.startswith("codex-") and JOB_ID_RE.match(name)]
 
-    def _create_job_dir(self, job_id: str) -> Path:
+    def _create_job_dir(self, job_id: str) -> tuple[Path, int]:
         validate_job_id(job_id, "codex")
         root_fd = self._state_root_fd
         owned_root = False
@@ -345,7 +445,10 @@ class CodexJobManager:
             owned_root = True
         job_fd: int | None = None
         try:
-            job_fd = create_private_subdir_at(root_fd, job_id)
+            job_fd = create_private_subdir_at(root_fd, job_id, exist_ok=False)
+            ret_fd = job_fd
+            job_fd = None  # Ownership transferred to caller
+            return self.state_dir / job_id, ret_fd
         finally:
             if job_fd is not None:
                 try:
@@ -357,7 +460,6 @@ class CodexJobManager:
                     os.close(root_fd)
                 except OSError:
                     pass
-        return self.state_dir / job_id
 
     def _find_active_job_for_thread(self, thread_id: str) -> tuple[str, str] | None:
         """Check in-memory and pinned disk jobs for any live or orphaned job sharing thread_id."""
@@ -366,7 +468,7 @@ class CodexJobManager:
             if tid == thread_id and (
                 job.state not in TERMINAL_STATES
                 or not job.done_event.is_set()
-                or (not job.terminated and is_group_live(job.pid or 0))
+                or (not job.terminated and has_live_group_members(job.pid or 0))
             ):
                 eff_state = "orphaned" if (job.done_event.is_set() and not job.terminated) else job.state
                 return jid, eff_state
@@ -420,6 +522,7 @@ class CodexJobManager:
             return
         terminal.sort(key=lambda j: j.finished_at or j.started_at)
         for old in terminal[: len(terminal) - MAX_CACHED_TERMINAL_JOBS]:
+            old.close_dir_fd()
             self._jobs.pop(old.job_id, None)
 
     def list_models(self, query: str = "", limit: int = 30) -> dict[str, Any]:
@@ -536,6 +639,8 @@ class CodexJobManager:
         idle_timeout_sec: int = DEFAULT_IDLE_TIMEOUT_SEC,
     ) -> dict[str, Any]:
         """Spawn a non-blocking `codex exec --json` job and return its handle immediately."""
+        if self._shutting_down:
+            raise RuntimeError("CodexJobManager is shutting down; refusing new jobs.")
         if not prompt or not prompt.strip():
             raise ValueError("prompt must be non-empty.")
         cwd_path, resolved_schema = self._validate_common(
@@ -547,40 +652,54 @@ class CodexJobManager:
         )
 
         codex_bin = self._codex_bin()
-        job_id = f"codex-{uuid.uuid4().hex[:10]}"
-        job_dir = self._create_job_dir(job_id)
-        out_tmp_dir, out_tmp_fd = create_private_temp_dir(f"cli-agents-{job_id}-")
-        last_msg_path = out_tmp_dir / "last_message.txt"
+        job_id = f"codex-{uuid.uuid4().hex[:16]}"
+        job_dir_fd: int | None = None
+        out_tmp_dir: Path | None = None
+        out_tmp_fd: int | None = None
+        try:
+            job_dir, job_dir_fd = self._create_job_dir(job_id)
+            # Note: codex-cli's Node wrapper breaks `/proc/self/fd/<fd>/...` with ENOTDIR,
+            # so -o uses a verified private 0700 temp path bound to state_id + inode-checked cleanup.
+            out_tmp_dir, out_tmp_fd = create_private_temp_dir(self._temp_dir_prefix(job_id))
+            last_msg_path = out_tmp_dir / "last_message.txt"
 
-        argv = [
-            codex_bin,
-            "exec",
-            "--json",
-            "-o",
-            str(last_msg_path),
-            "-C",
-            str(cwd_path),
-            "-s",
-            sandbox,
-            "-c",
-            'approval_policy="never"',
-        ]
-        if skip_git_repo_check:
-            argv.append("--skip-git-repo-check")
-        if model:
-            argv.extend(["-m", model])
-        if reasoning_effort:
-            argv.extend(["-c", f'model_reasoning_effort="{reasoning_effort}"'])
-        if profile:
-            argv.extend(["-p", profile])
-        if worktree:
-            argv.append("--worktree")
-        if add_dirs:
-            for d in add_dirs:
-                argv.extend(["--add-dir", d])
-        if resolved_schema is not None:
-            argv.extend(["--output-schema", str(resolved_schema)])
-        argv.append("-")
+            argv = [
+                codex_bin,
+                "exec",
+                "--json",
+                "-o",
+                str(last_msg_path),
+                "-C",
+                str(cwd_path),
+                "-s",
+                sandbox,
+                "-c",
+                'approval_policy="never"',
+            ]
+            if skip_git_repo_check:
+                argv.append("--skip-git-repo-check")
+            if model:
+                argv.extend(["-m", model])
+            if reasoning_effort:
+                argv.extend(["-c", f'model_reasoning_effort="{reasoning_effort}"'])
+            if profile:
+                argv.extend(["-p", profile])
+            if worktree:
+                argv.append("--worktree")
+            if add_dirs:
+                for d in add_dirs:
+                    argv.extend(["--add-dir", d])
+            if resolved_schema is not None:
+                argv.extend(["--output-schema", str(resolved_schema)])
+            argv.append("-")
+        except BaseException:
+            cleanup_private_temp_dir(out_tmp_dir, out_tmp_fd, ("last_message.txt",))
+            if job_dir_fd is not None:
+                try:
+                    os.close(job_dir_fd)
+                except OSError:
+                    pass
+            raise
 
         return await self._launch_job(
             codex_bin=codex_bin,
@@ -588,6 +707,7 @@ class CodexJobManager:
             prompt=prompt,
             job_id=job_id,
             job_dir=job_dir,
+            job_dir_fd=job_dir_fd,
             cwd=str(cwd_path),
             kind="exec",
             model=model,
@@ -613,6 +733,8 @@ class CodexJobManager:
         idle_timeout_sec: int = DEFAULT_IDLE_TIMEOUT_SEC,
     ) -> dict[str, Any]:
         """Run a non-blocking read-only `codex exec review` job."""
+        if self._shutting_down:
+            raise RuntimeError("CodexJobManager is shutting down; refusing new jobs.")
         cwd_path, _ = self._validate_common(
             cwd=cwd,
             reasoning_effort=reasoning_effort,
@@ -629,38 +751,50 @@ class CodexJobManager:
             uncommitted = True
 
         codex_bin = self._codex_bin()
-        job_id = f"codex-{uuid.uuid4().hex[:10]}"
-        job_dir = self._create_job_dir(job_id)
-        out_tmp_dir, out_tmp_fd = create_private_temp_dir(f"cli-agents-{job_id}-")
-        last_msg_path = out_tmp_dir / "last_message.txt"
+        job_id = f"codex-{uuid.uuid4().hex[:16]}"
+        job_dir_fd: int | None = None
+        out_tmp_dir: Path | None = None
+        out_tmp_fd: int | None = None
+        try:
+            job_dir, job_dir_fd = self._create_job_dir(job_id)
+            out_tmp_dir, out_tmp_fd = create_private_temp_dir(self._temp_dir_prefix(job_id))
+            last_msg_path = out_tmp_dir / "last_message.txt"
 
-        argv = [
-            codex_bin,
-            "exec",
-            "--json",
-            "-o",
-            str(last_msg_path),
-            "-s",
-            "read-only",
-            "-c",
-            'approval_policy="never"',
-        ]
-        if model:
-            argv.extend(["-m", model])
-        if reasoning_effort:
-            argv.extend(["-c", f'model_reasoning_effort="{reasoning_effort}"'])
-        if profile:
-            argv.extend(["-p", profile])
+            argv = [
+                codex_bin,
+                "exec",
+                "--json",
+                "-o",
+                str(last_msg_path),
+                "-s",
+                "read-only",
+                "-c",
+                'approval_policy="never"',
+            ]
+            if model:
+                argv.extend(["-m", model])
+            if reasoning_effort:
+                argv.extend(["-c", f'model_reasoning_effort="{reasoning_effort}"'])
+            if profile:
+                argv.extend(["-p", profile])
 
-        argv.append("review")
-        if uncommitted:
-            argv.append("--uncommitted")
-        elif base:
-            argv.extend(["--base", base])
-        elif commit:
-            argv.extend(["--commit", commit])
-        elif has_prompt:
-            argv.append("-")
+            argv.append("review")
+            if uncommitted:
+                argv.append("--uncommitted")
+            elif base:
+                argv.extend(["--base", base])
+            elif commit:
+                argv.extend(["--commit", commit])
+            elif has_prompt:
+                argv.append("-")
+        except BaseException:
+            cleanup_private_temp_dir(out_tmp_dir, out_tmp_fd, ("last_message.txt",))
+            if job_dir_fd is not None:
+                try:
+                    os.close(job_dir_fd)
+                except OSError:
+                    pass
+            raise
 
         return await self._launch_job(
             codex_bin=codex_bin,
@@ -668,6 +802,7 @@ class CodexJobManager:
             prompt=prompt if has_prompt else None,
             job_id=job_id,
             job_dir=job_dir,
+            job_dir_fd=job_dir_fd,
             cwd=str(cwd_path),
             kind="review",
             model=model,
@@ -689,6 +824,8 @@ class CodexJobManager:
         idle_timeout_sec: int | None = None,
     ) -> dict[str, Any]:
         """Continue a prior Codex thread (`codex exec resume <thread_id>`) with a follow-up prompt."""
+        if self._shutting_down:
+            raise RuntimeError("CodexJobManager is shutting down; refusing resume.")
         if not prompt or not prompt.strip():
             raise ValueError("prompt must be non-empty for codex_resume.")
         validate_job_id(job_id, "codex")
@@ -732,6 +869,7 @@ class CodexJobManager:
                 f"Thread '{tid_str}' already has an active job; wait or cancel it first."
             )
 
+        job_dir_fd: int | None = None
         out_tmp_dir: Path | None = None
         out_tmp_fd: int | None = None
         try:
@@ -742,9 +880,9 @@ class CodexJobManager:
                     f"'{conflict[0]}' (state='{conflict[1]}'); wait or cancel it first."
                 )
             codex_bin = self._codex_bin()
-            new_job_id = f"codex-{uuid.uuid4().hex[:10]}"
-            new_job_dir = self._create_job_dir(new_job_id)
-            out_tmp_dir, out_tmp_fd = create_private_temp_dir(f"cli-agents-{new_job_id}-")
+            new_job_id = f"codex-{uuid.uuid4().hex[:16]}"
+            new_job_dir, job_dir_fd = self._create_job_dir(new_job_id)
+            out_tmp_dir, out_tmp_fd = create_private_temp_dir(self._temp_dir_prefix(new_job_id))
             last_msg_path = out_tmp_dir / "last_message.txt"
 
             argv = [codex_bin, "exec"]
@@ -770,6 +908,11 @@ class CodexJobManager:
             argv.extend([tid_str, "-"])
         except BaseException:
             cleanup_private_temp_dir(out_tmp_dir, out_tmp_fd, ("last_message.txt",))
+            if job_dir_fd is not None:
+                try:
+                    os.close(job_dir_fd)
+                except OSError:
+                    pass
             self._reservations.release(tid_str)
             raise
 
@@ -779,6 +922,7 @@ class CodexJobManager:
             prompt=prompt,
             job_id=new_job_id,
             job_dir=new_job_dir,
+            job_dir_fd=job_dir_fd,
             cwd=str(cwd_path),
             kind="resume",
             model=eff_model,
@@ -800,6 +944,7 @@ class CodexJobManager:
         prompt: str | None,
         job_id: str,
         job_dir: Path,
+        job_dir_fd: int | None = None,
         cwd: str,
         kind: str,
         model: str | None,
@@ -812,8 +957,13 @@ class CodexJobManager:
         out_tmp_dir: Path | None = None,
         out_tmp_fd: int | None = None,
     ) -> dict[str, Any]:
+        self._inflight_launches += 1
+        self._launches_drained.clear()
         proc: asyncio.subprocess.Process | None = None
+        job: CodexJob | None = None
         try:
+            if self._shutting_down:
+                raise RuntimeError("CodexJobManager is shutting down; refusing launch.")
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 cwd=cwd,
@@ -824,13 +974,17 @@ class CodexJobManager:
                 start_new_session=True,
                 limit=DEFAULT_STREAM_LIMIT,
             )
+            if self._shutting_down:
+                raise RuntimeError("CodexJobManager is shutting down; terminating newly spawned job.")
             now = time.time()
+            now_mono = time.monotonic()
             job = CodexJob(
                 job_id=job_id,
                 parent_job_id=parent_job_id,
                 thread_id=thread_id,
                 state_root=self._root_ref(),
                 job_dir=job_dir,
+                job_dir_fd=job_dir_fd,
                 cwd=cwd,
                 kind=kind,
                 requested_model=model,
@@ -842,23 +996,72 @@ class CodexJobManager:
                 proc_start_time=get_proc_start_time(proc.pid),
                 started_at=now,
                 last_activity_at=now,
+                last_activity_mono=now_mono,
                 out_tmp_dir=out_tmp_dir,
                 out_tmp_fd=out_tmp_fd,
                 proc=proc,
             )
+            job_dir_fd = None  # Ownership transferred to CodexJob
             if thread_id:
                 job.telemetry.thread_id = thread_id
             self._jobs[job_id] = job
             job.persist(force=True)
             job.supervisor_task = asyncio.create_task(self._supervise_job(job, prompt=prompt))
+
+            def _on_supervisor_done(_t: asyncio.Task[None], j: CodexJob = job) -> None:
+                if j.done_event.is_set():
+                    return
+                if j.proc is not None and (j.proc.returncode is None or has_live_group_members(j.proc.pid)):
+                    force_kill_pgid_sync(j.proc.pid)
+                j.terminated = not has_live_group_members(j.pid or 0)
+                if j.state == "running":
+                    j.state = "failed"
+                    j.error = "Supervisor cancelled before starting."
+                    j.finished_at = time.time()
+                cleanup_private_temp_dir(j.out_tmp_dir, j.out_tmp_fd, ("last_message.txt",))
+                j.out_tmp_dir = None
+                j.out_tmp_fd = None
+                j.close_dir_fd()
+                if j.thread_id:
+                    self._reservations.release(j.thread_id)
+                j.done_event.set()
+
+            job.supervisor_task.add_done_callback(_on_supervisor_done)
         except BaseException:
             self._jobs.pop(job_id, None)
+            # Terminate child FIRST before cleaning up out_tmp_dir or releasing reservation!
+            if proc is not None:
+                try:
+                    await asyncio.shield(terminate_pgid(proc.pid, proc=proc, grace_sec=1.0))
+                except BaseException:
+                    pass
+                finally:
+                    if proc.returncode is None or has_live_group_members(proc.pid):
+                        force_kill_pgid_sync(proc.pid)
+            else:
+                try:
+                    await asyncio.shield(
+                        terminate_stray_job_processes(job_id, self._state_id, grace_sec=1.0)
+                    )
+                except BaseException:
+                    pass
             cleanup_private_temp_dir(out_tmp_dir, out_tmp_fd, ("last_message.txt",))
+            if job is not None:
+                job.out_tmp_dir = None
+                job.out_tmp_fd = None
+                job.close_dir_fd()
+            if job_dir_fd is not None:
+                try:
+                    os.close(job_dir_fd)
+                except OSError:
+                    pass
             if thread_id:
                 self._reservations.release(thread_id)
-            if proc is not None:
-                await terminate_pgid(proc.pid, proc=proc, grace_sec=1.0)
             raise
+        finally:
+            self._inflight_launches -= 1
+            if self._inflight_launches == 0:
+                self._launches_drained.set()
 
         return {
             "job_id": job.job_id,
@@ -876,11 +1079,28 @@ class CodexJobManager:
         }
 
     def _ensure_terminate_task(self, job: CodexJob) -> asyncio.Task[None]:
+        if job.terminated:
+            async def _noop() -> None:
+                return None
+
+            return asyncio.create_task(_noop())
         if job.terminate_task is None or job.terminate_task.done():
             pgid = job.pid or 0
-            job.terminate_task = asyncio.create_task(
-                terminate_pgid(pgid, proc=job.proc, grace_sec=self.cancel_grace_sec)
-            )
+            if job.proc is not None and job.proc.returncode is None:
+                job.terminate_task = asyncio.create_task(
+                    terminate_pgid(pgid, proc=job.proc, grace_sec=self.cancel_grace_sec)
+                )
+            else:
+                async def _verified_cleanup() -> None:
+                    await terminate_verified_orphan_group(
+                        pgid,
+                        job.proc_start_time,
+                        job_id=job.job_id,
+                        state_id=self._state_id,
+                        grace_sec=self.cancel_grace_sec,
+                    )
+
+                job.terminate_task = asyncio.create_task(_verified_cleanup())
         return job.terminate_task
 
     async def _supervise_job(self, job: CodexJob, *, prompt: str | None) -> None:
@@ -898,10 +1118,13 @@ class CodexJobManager:
 
         def touch_activity() -> None:
             job.last_activity_at = time.time()
+            job.last_activity_mono = time.monotonic()
 
         def mark_oversized(prefix: bytes) -> None:
             nonlocal oversized_after_final_text
-            if any(needle in prefix for needle in CODEX_TEXT_NEEDLES):
+            if any(needle in prefix for needle in CODEX_TEXT_NEEDLES) and not any(
+                ex in prefix for ex in CODEX_EXCLUDE_HEADER_NEEDLES
+            ):
                 oversized_after_final_text = True
 
         def mark_spool_error(_exc: OSError) -> None:
@@ -965,76 +1188,84 @@ class CodexJobManager:
 
         async def read_stdout() -> None:
             nonlocal oversized_after_final_text
-            with open_job_dir_fd(self._root_ref(), job.job_id, "codex") as dir_fd:
-                raw_f = open_artifact_append(dir_fd, "events.jsonl") if dir_fd is not None else None
-                if raw_f is None:
-                    job.spool_complete = False
-                try:
-                    async for line in iter_stream_lines(
-                        proc.stdout,
-                        raw_file=raw_f,
-                        on_activity=touch_activity,
-                        on_oversized_line=mark_oversized,
-                        on_write_error=mark_spool_error,
-                        max_line_bytes=DEFAULT_STREAM_LIMIT,
-                        split_cr=False,
-                    ):
-                        text = line.decode("utf-8", errors="replace").strip()
-                        if not text:
-                            continue
-                        try:
-                            ev = json.loads(text)
-                        except json.JSONDecodeError:
-                            continue
-                        if not isinstance(ev, dict):
-                            continue
+            raw_f = None
+            if job.job_dir_fd is not None:
+                raw_f = open_artifact_append(job.job_dir_fd, "events.jsonl")
+            else:
+                with open_job_dir_fd(self._root_ref(), job.job_id, "codex") as dir_fd:
+                    raw_f = open_artifact_append(dir_fd, "events.jsonl") if dir_fd is not None else None
+            if raw_f is None:
+                job.spool_complete = False
+            try:
+                async for line in iter_stream_lines(
+                    proc.stdout,
+                    raw_file=raw_f,
+                    on_activity=touch_activity,
+                    on_oversized_line=mark_oversized,
+                    on_write_error=mark_spool_error,
+                    max_line_bytes=DEFAULT_STREAM_LIMIT,
+                    split_cr=False,
+                ):
+                    text = line.decode("utf-8", errors="replace").strip()
+                    if not text:
+                        continue
+                    try:
+                        ev = json.loads(text)
+                    except (json.JSONDecodeError, ValueError, RecursionError):
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
 
-                        milestone = job.telemetry.apply_event(
-                            ev, now=time.time(), started_at=job.started_at
-                        )
-                        if ev.get("type") == "item.completed":
-                            item = ev.get("item")
-                            if (
-                                isinstance(item, dict)
-                                and item.get("type") == "agent_message"
-                                and isinstance(item.get("text"), str)
-                                and item["text"].strip()
-                            ):
-                                oversized_after_final_text = False
-                        first_thread = bool(job.telemetry.thread_id and not job.thread_id)
-                        if first_thread:
-                            job.thread_id = job.telemetry.thread_id
-                            assert job.thread_id is not None
-                            if self._reservations.try_acquire(job.thread_id):
-                                reserved_threads.add(job.thread_id)
-                        if first_thread or milestone:
-                            try:
-                                job.persist(force=first_thread)
-                            except OSError:
-                                pass
-                        if milestone:
-                            enqueue_progress(milestone)
-                finally:
-                    if raw_f is not None:
-                        raw_f.close()
+                    milestone = job.telemetry.apply_event(
+                        ev, now=time.time(), started_at=job.started_at
+                    )
+                    if ev.get("type") == "item.completed":
+                        item = ev.get("item")
+                        if (
+                            isinstance(item, dict)
+                            and item.get("type") == "agent_message"
+                            and isinstance(item.get("text"), str)
+                            and item["text"].strip()
+                        ):
+                            oversized_after_final_text = False
+                    first_thread = bool(job.telemetry.thread_id and not job.thread_id)
+                    if first_thread:
+                        job.thread_id = job.telemetry.thread_id
+                        assert job.thread_id is not None
+                        if self._reservations.try_acquire(job.thread_id):
+                            reserved_threads.add(job.thread_id)
+                    if first_thread or milestone:
+                        try:
+                            job.persist(force=first_thread)
+                        except OSError:
+                            pass
+                    if milestone:
+                        enqueue_progress(milestone)
+            finally:
+                if raw_f is not None:
+                    raw_f.close()
 
         async def read_stderr() -> None:
-            with open_job_dir_fd(self._root_ref(), job.job_id, "codex") as dir_fd:
-                err_f = open_artifact_append(dir_fd, "stderr.log") if dir_fd is not None else None
-                try:
-                    async for line in iter_stream_lines(
-                        proc.stderr,
-                        raw_file=err_f,
-                        on_activity=touch_activity,
-                        max_line_bytes=STDERR_MAX_LINE_BYTES,
-                        split_cr=True,
-                    ):
-                        decoded = line.decode("utf-8", errors="replace").strip()
-                        if decoded:
-                            job.stderr_tail.append(decoded[:300])
-                finally:
-                    if err_f is not None:
-                        err_f.close()
+            err_f = None
+            if job.job_dir_fd is not None:
+                err_f = open_artifact_append(job.job_dir_fd, "stderr.log")
+            else:
+                with open_job_dir_fd(self._root_ref(), job.job_id, "codex") as dir_fd:
+                    err_f = open_artifact_append(dir_fd, "stderr.log") if dir_fd is not None else None
+            try:
+                async for line in iter_stream_lines(
+                    proc.stderr,
+                    raw_file=err_f,
+                    on_activity=touch_activity,
+                    max_line_bytes=STDERR_MAX_LINE_BYTES,
+                    split_cr=True,
+                ):
+                    decoded = line.decode("utf-8", errors="replace").strip()
+                    if decoded:
+                        job.stderr_tail.append(decoded[:300])
+            finally:
+                if err_f is not None:
+                    err_f.close()
 
         async def idle_watchdog() -> None:
             while proc.returncode is None and job.state == "running":
@@ -1043,7 +1274,7 @@ class CodexJobManager:
                     break
                 if job.idle_timeout_sec <= 0:
                     continue
-                idle_sec = time.time() - job.last_activity_at
+                idle_sec = time.monotonic() - job.last_activity_mono
                 if idle_sec >= job.idle_timeout_sec:
                     job.state = "stalled"
                     hint = (
@@ -1076,6 +1307,9 @@ class CodexJobManager:
                     pgid,
                     proc,
                     [stdout_task, stderr_task],
+                    leader_start_time=job.proc_start_time,
+                    job_id=job.job_id,
+                    state_id=self._state_id,
                     eof_grace_sec=self.reader_eof_grace_sec,
                     kill_grace_sec=min(1.0, self.cancel_grace_sec),
                 )
@@ -1100,29 +1334,35 @@ class CodexJobManager:
             streamed = job.telemetry.final_text
             skipped_oversized = False
             if (not streamed) or (oversized_after_final_text and job.spool_complete):
-                recovered, skipped_oversized = await _recover_text_from_codex_events_async(
-                    self._root_ref(), job.job_id
+                recovered, skipped_oversized = await self._recover_events_async(
+                    job.job_id, pinned_dir_fd=job.job_dir_fd
                 )
                 if recovered and not (oversized_after_final_text and skipped_oversized):
                     streamed = recovered
 
             final_text, used_last_msg = _choose_codex_final_text(last_msg_bytes, streamed)
+            streamed_clean = sanitize_utf8_text(streamed).strip()
             unrecovered_oversized = (
                 exit_code == 0
                 and oversized_after_final_text
                 and (skipped_oversized or not job.spool_complete)
-                and not (used_last_msg and final_text and final_text != streamed.strip())
+                and not (used_last_msg and final_text and final_text != streamed_clean)
             )
             if unrecovered_oversized:
                 final_text = ""
                 job.telemetry.final_text = ""
+                job.answer_in_events = False
             elif final_text:
                 job.telemetry.final_text = final_text
+                job.answer_in_events = bool(streamed_clean) and (final_text == streamed_clean)
                 try:
-                    with open_job_dir_fd(self._root_ref(), job.job_id, "codex") as dir_fd:
-                        if dir_fd is None:
-                            raise OSError(f"Validated job directory unavailable: {job.job_dir}")
-                        atomic_write_artifact_text(dir_fd, "final.txt", final_text)
+                    if job.job_dir_fd is not None:
+                        atomic_write_artifact_text(job.job_dir_fd, "final.txt", final_text)
+                    else:
+                        with open_job_dir_fd(self._root_ref(), job.job_id, "codex") as dir_fd:
+                            if dir_fd is None:
+                                raise OSError(f"Validated job directory unavailable: {job.job_dir}")
+                            atomic_write_artifact_text(dir_fd, "final.txt", final_text)
                     job.final_text_saved = True
                 except OSError as exc:
                     job.error = job.error or f"Warning: failed to write final.txt ({exc})"
@@ -1151,16 +1391,62 @@ class CodexJobManager:
                     else f"Warning: failed to persist meta.json ({exc})"
                 )
         except BaseException as exc:
+            stop_progress_queue()
+            close_subprocess_read_pipes(proc)
+            for t in (watchdog_task, stdin_task, stdout_task, stderr_task, progress_task):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(
+                watchdog_task, stdin_task, stdout_task, stderr_task, progress_task, return_exceptions=True
+            )
+            if proc.returncode is None:
+                try:
+                    await asyncio.shield(
+                        terminate_pgid(pgid, proc=proc, grace_sec=min(1.0, self.cancel_grace_sec))
+                    )
+                except BaseException:
+                    pass
+                finally:
+                    if proc.returncode is None or has_live_group_members(pgid):
+                        force_kill_pgid_sync(pgid)
+            elif not job.terminated:
+                try:
+                    await asyncio.shield(
+                        terminate_verified_orphan_group(
+                            pgid,
+                            job.proc_start_time,
+                            job_id=job.job_id,
+                            state_id=self._state_id,
+                            grace_sec=min(1.0, self.cancel_grace_sec),
+                        )
+                    )
+                except BaseException:
+                    pass
+            if job.proc_start_time is not None and has_linux_proc():
+                job.terminated = not bool(find_live_group_pids(pgid, job.proc_start_time))
+            else:
+                job.terminated = not has_live_group_members(pgid)
             if job.state == "running":
                 job.state = "failed"
                 job.error = f"Supervisor aborted: {exc}"
                 job.finished_at = time.time()
-                job.terminated = not is_group_live(pgid)
+            try:
+                job.persist(force=True)
+                job.persisted_terminal = True
+            except OSError:
+                pass
             raise
         finally:
             cleanup_private_temp_dir(job.out_tmp_dir, job.out_tmp_fd, ("last_message.txt",))
             job.out_tmp_dir = None
             job.out_tmp_fd = None
+            if (
+                job.persisted_terminal
+                and job.terminated
+                and (not job.telemetry.final_text or job.final_text_saved)
+                and not self._replay_tasks
+            ):
+                job.close_dir_fd()
             for tid in reserved_threads:
                 self._reservations.release(tid)
             job.done_event.set()
@@ -1169,7 +1455,9 @@ class CodexJobManager:
     def _load_job_meta(self, job_id: str) -> dict[str, Any] | None:
         """Read-only lookup of job metadata (in-memory first, then pinned dir_fd without mutating files)."""
         if job_id in self._jobs:
-            return self._jobs[job_id].to_meta()
+            job = self._jobs[job_id]
+            self._maybe_retry_terminal_persist(job)
+            return job.to_meta()
         retained = self._unpersisted_orphan_meta.get(job_id)
         if retained is not None:
             try:
@@ -1189,7 +1477,7 @@ class CodexJobManager:
             return None
         try:
             meta = json.loads(raw)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError, RecursionError):
             return None
         if not isinstance(meta, dict):
             return None
@@ -1205,11 +1493,33 @@ class CodexJobManager:
         )
         if is_unterminated:
             owner_alive = is_same_process(meta.get("owner_pid"), meta.get("owner_start_time"))
+            pgid = int(meta.get("pid") or 0)
             if owner_alive:
-                if meta.get("state") != "running":
+                if state == "running":
+                    pass
+                elif state in TERMINAL_STATES and meta.get("finished_at") is not None:
+                    verified_pids = find_verified_group_pids(
+                        pgid, meta.get("proc_start_time"), job_id=job_id, state_id=self._state_id
+                    )
+                    if verified_pids:
+                        meta["state"] = "orphaned"
+                        meta["error"] = (
+                            meta.get("error")
+                            or f"Surviving verified child group pid={pgid} is still alive after job finished. "
+                            f"Call codex_cancel(job_id='{job_id}') to terminate it."
+                        )
+                    elif is_unverified_legacy_group_live(
+                        pgid, meta.get("proc_start_time"), meta.get("launch_provenance")
+                    ):
+                        meta["state"] = "orphaned_unverified"
+                        meta["error"] = (
+                            meta.get("error")
+                            or f"Unverified child group pid={pgid} is still alive after job finished; "
+                            f"blocking resume without sending automatic signals."
+                        )
+                else:
                     meta["state"] = "running"
             else:
-                pgid = int(meta.get("pid") or 0)
                 verified_pids = find_verified_group_pids(
                     pgid, meta.get("proc_start_time"), job_id=job_id, state_id=self._state_id
                 )
@@ -1242,6 +1552,7 @@ class CodexJobManager:
     def _format_terminal_result(
         self, meta: dict[str, Any], final_text: str, source_path: Path | None
     ) -> dict[str, Any]:
+        final_text = sanitize_utf8_text(final_text)
         truncated = False
         inline_text = final_text
         if source_path is not None and len(final_text) > FINAL_TEXT_INLINE_LIMIT:
@@ -1297,13 +1608,20 @@ class CodexJobManager:
             finally:
                 if progress_cb is not None and progress_cb in job.progress_callbacks:
                     job.progress_callbacks.remove(progress_cb)
+            self._maybe_retry_terminal_persist(job)
             source: Path | None = None
-            with open_job_dir_fd(self._root_ref(), job_id, "codex") as dir_fd:
-                if dir_fd is not None:
-                    if job.final_text_saved:
-                        source = verify_artifact_path_matches_fd(dir_fd, "final.txt", job.final_text_path)
-                    elif job.spool_complete:
-                        source = verify_artifact_path_matches_fd(dir_fd, "events.jsonl", job.events_path)
+            if job.job_dir_fd is not None:
+                if job.final_text_saved:
+                    source = verify_artifact_path_matches_fd(job.job_dir_fd, "final.txt", job.final_text_path)
+                elif job.spool_complete and job.answer_in_events:
+                    source = verify_artifact_path_matches_fd(job.job_dir_fd, "events.jsonl", job.events_path)
+            else:
+                with open_job_dir_fd(self._root_ref(), job_id, "codex") as dir_fd:
+                    if dir_fd is not None:
+                        if job.final_text_saved:
+                            source = verify_artifact_path_matches_fd(dir_fd, "final.txt", job.final_text_path)
+                        elif job.spool_complete and job.answer_in_events:
+                            source = verify_artifact_path_matches_fd(dir_fd, "events.jsonl", job.events_path)
             return self._format_terminal_result(job.to_meta(), job.telemetry.final_text, source)
 
         meta = self._load_job_meta(job_id)
@@ -1338,48 +1656,73 @@ class CodexJobManager:
                     last_msg_bytes = read_artifact_bytes(dir_fd, "last_message.txt")
                     last_msg_from_job_dir = bool(last_msg_bytes)
 
+        stranded_path: Path | None = None
+        stranded_fd: int | None = None
         if not final_text:
             raw_out_tmp = meta.get("out_tmp_dir")
             if not last_msg_bytes and isinstance(raw_out_tmp, str) and raw_out_tmp:
                 stranded = open_verified_stranded_temp_dir(
-                    raw_out_tmp, expected_prefix=f"cli-agents-{job_id}-"
+                    raw_out_tmp, expected_prefix=self._temp_dir_prefix(job_id)
                 )
                 if stranded is not None:
                     stranded_path, stranded_fd = stranded
-                    try:
-                        last_msg_bytes = read_artifact_bytes(stranded_fd, "last_message.txt")
-                    finally:
-                        cleanup_private_temp_dir(stranded_path, stranded_fd, ("last_message.txt",))
+                    last_msg_bytes = read_artifact_bytes(stranded_fd, "last_message.txt")
 
-            ev_text, skipped_oversized = await _recover_text_from_codex_events_async(
-                self._root_ref(), job_id
-            )
-            chosen, used_last_msg = _choose_codex_final_text(last_msg_bytes, ev_text)
-            if skipped_oversized and not (used_last_msg and chosen and chosen != ev_text.strip()):
-                meta = dict(meta)
-                meta["state"] = "failed"
-                meta["error"] = (
-                    meta.get("error")
-                    or f"Final assistant response exceeded replay limit ({MAX_REPLAY_MATCH_LINE_BYTES} bytes); "
-                    f"inspect raw log at {meta.get('events_path') or (job_dir / 'events.jsonl')}."
-                )
-                final_text = ""
-                source_path = None
-            elif chosen:
-                final_text = chosen
-                with open_job_dir_fd(self._root_ref(), job_id, "codex") as dir_fd:
-                    if dir_fd is not None:
-                        if used_last_msg:
-                            if last_msg_from_job_dir:
-                                source_path = verify_artifact_path_matches_fd(
-                                    dir_fd, "last_message.txt", job_dir / "last_message.txt"
-                                )
+            try:
+                ev_text, skipped_oversized = await self._recover_events_async(job_id)
+                chosen, used_last_msg = _choose_codex_final_text(last_msg_bytes, ev_text)
+                if skipped_oversized and not (
+                    used_last_msg and chosen and chosen != sanitize_utf8_text(ev_text).strip()
+                ):
+                    meta = dict(meta)
+                    meta["state"] = "failed"
+                    meta["error"] = (
+                        meta.get("error")
+                        or f"Final assistant response exceeded replay limit ({MAX_REPLAY_MATCH_LINE_BYTES} bytes); "
+                        f"inspect raw log at {meta.get('events_path') or (job_dir / 'events.jsonl')}."
+                    )
+                    final_text = ""
+                    source_path = None
+                elif chosen:
+                    final_text = chosen
+                    with open_job_dir_fd(self._root_ref(), job_id, "codex") as dir_fd:
+                        if dir_fd is not None:
+                            if stranded_fd is not None:
+                                # Only unlink/rmdir stranded out_tmp_dir AFTER atomically persisting final.txt!
+                                try:
+                                    atomic_write_artifact_text(dir_fd, "final.txt", final_text)
+                                    cleanup_private_temp_dir(
+                                        stranded_path, stranded_fd, ("last_message.txt",)
+                                    )
+                                    stranded_path = None
+                                    stranded_fd = None
+                                    source_path = verify_artifact_path_matches_fd(
+                                        dir_fd, "final.txt", job_dir / "final.txt"
+                                    )
+                                except OSError:
+                                    # Preserve stranded out_tmp_dir so a later wait() can still recover it!
+                                    source_path = None
+                            elif used_last_msg:
+                                if last_msg_from_job_dir:
+                                    source_path = verify_artifact_path_matches_fd(
+                                        dir_fd, "last_message.txt", job_dir / "last_message.txt"
+                                    )
+                                else:
+                                    source_path = None
                             else:
-                                source_path = None
-                        else:
-                            source_path = verify_artifact_path_matches_fd(
-                                dir_fd, "events.jsonl", job_dir / "events.jsonl"
-                            )
+                                source_path = verify_artifact_path_matches_fd(
+                                    dir_fd, "events.jsonl", job_dir / "events.jsonl"
+                                )
+                elif stranded_fd is not None:
+                    cleanup_private_temp_dir(stranded_path, stranded_fd, ("last_message.txt",))
+                    stranded_path = None
+                    stranded_fd = None
+            finally:
+                if stranded_fd is not None:
+                    try:
+                        os.close(stranded_fd)
+                    except OSError:
+                        pass
         return self._format_terminal_result(meta, final_text, source_path)
 
     def status(self, job_id: str | None = None) -> dict[str, Any]:
@@ -1414,7 +1757,8 @@ class CodexJobManager:
 
         summaries: list[dict[str, Any]] = []
         seen: set[str] = set()
-        for jid, job in self._jobs.items():
+        for jid, job in list(self._jobs.items()):
+            self._maybe_retry_terminal_persist(job)
             seen.add(jid)
             m = job.to_meta()
             tel = m["telemetry"]
@@ -1578,13 +1922,71 @@ class CodexJobManager:
             }
 
         if job.done_event.is_set() and job.state in TERMINAL_STATES:
+            if job.terminated:
+                self._maybe_retry_terminal_persist(job)
+                return {
+                    "job_id": job_id,
+                    "state": job.state,
+                    "terminated": True,
+                    "message": f"Job already finished with state '{job.state}'.",
+                }
+            # Surviving descendant left terminated=False: retry pidfd-verified group cleanup
+            pgid = job.pid or 0
+            outcome, remaining = await terminate_verified_orphan_group(
+                pgid,
+                job.proc_start_time,
+                job_id=job.job_id,
+                state_id=self._state_id,
+                grace_sec=self.cancel_grace_sec,
+            )
+            if outcome in ("terminated", "already_exited"):
+                job.terminated = True
+                try:
+                    job.persist(force=True)
+                    job.persisted_terminal = True
+                    if not job.telemetry.final_text or job.final_text_saved:
+                        job.close_dir_fd()
+                except OSError:
+                    job.persisted_terminal = False
+                self._evict_old_terminal_jobs()
+                return {
+                    "job_id": job.job_id,
+                    "thread_id": job.thread_id,
+                    "state": job.state,
+                    "terminated": True,
+                    "message": "Cleaned up surviving child process group.",
+                }
+            if outcome == "still_alive":
+                return {
+                    "job_id": job.job_id,
+                    "thread_id": job.thread_id,
+                    "state": "orphaned",
+                    "terminated": False,
+                    "remaining_pids": remaining,
+                    "error": f"Failed to terminate verified surviving PIDs: {remaining}",
+                }
             return {
-                "job_id": job_id,
-                "state": job.state,
-                "message": f"Job already finished with state '{job.state}'.",
+                "job_id": job.job_id,
+                "thread_id": job.thread_id,
+                "state": "orphaned_unverified",
+                "terminated": False,
+                "remaining_pids": remaining,
+                "error": f"Unverified group members remain alive in pgid={pgid}: {remaining}; refusing automatic signals.",
             }
 
-        if job.state == "running":
+        # If process group already exited & drained (e.g. post-exit replay in flight), never
+        # signal the retired PGID and never clobber an exit_code==0 run to "cancelled".
+        if job.terminated:
+            await job.done_event.wait()
+            return {
+                "job_id": job.job_id,
+                "thread_id": job.thread_id,
+                "state": job.state,
+                "terminated": job.terminated,
+                "elapsed_sec": round(max(0.0, (job.finished_at or time.time()) - job.started_at), 1),
+            }
+
+        if job.state == "running" and job.exit_code is None:
             job.state = "cancelled"
             job.error = "Cancelled by caller. Thread preserved if thread_id was recorded."
             try:
@@ -1603,31 +2005,66 @@ class CodexJobManager:
         }
 
     async def shutdown(self) -> None:
-        """Terminate any still-running, terminating, or orphan-cancel tasks when the MCP server exits."""
-        active = [
-            j
-            for j in self._jobs.values()
-            if (j.supervisor_task is not None and not j.supervisor_task.done())
-            or (j.terminate_task is not None and not j.terminate_task.done())
-        ]
-        term_tasks: list[asyncio.Task[Any]] = []
-        for job in active:
-            if job.state == "running":
-                job.state = "cancelled"
-                job.error = "MCP server shut down while job was running."
-                try:
-                    job.persist(force=True)
-                except OSError:
-                    pass
-            term_tasks.append(self._ensure_terminate_task(job))
+        """Terminate all active/unterminated jobs, drain launches & replays, and release resources."""
+        self._shutting_down = True
+        await self._launches_drained.wait()
 
-        orphan_tasks = [t for t in self._orphan_cancel_tasks.values() if not t.done()]
-        if term_tasks or orphan_tasks:
-            await asyncio.gather(*term_tasks, *orphan_tasks, return_exceptions=True)
-        if active:
-            await asyncio.gather(
-                *(j.supervisor_task for j in active if j.supervisor_task is not None),
-                return_exceptions=True,
-            )
+        for _ in range(3):
+            active = [
+                j
+                for j in self._jobs.values()
+                if (j.supervisor_task is not None and not j.supervisor_task.done())
+                or (j.terminate_task is not None and not j.terminate_task.done())
+                or (not j.terminated)
+            ]
+            orphan_tasks = [t for t in self._orphan_cancel_tasks.values() if not t.done()]
+            if not active and not orphan_tasks:
+                break
+            term_tasks: list[asyncio.Task[Any]] = []
+            for job in active:
+                if job.state == "running" and not job.terminated and job.exit_code is None:
+                    job.state = "cancelled"
+                    job.error = "MCP server shut down while job was running."
+                    try:
+                        job.persist(force=True)
+                    except OSError:
+                        pass
+                if not job.terminated:
+                    term_tasks.append(self._ensure_terminate_task(job))
+
+            if term_tasks or orphan_tasks:
+                await asyncio.gather(*term_tasks, *orphan_tasks, return_exceptions=True)
+            sup_tasks = [
+                j.supervisor_task
+                for j in active
+                if j.supervisor_task is not None and not j.supervisor_task.done()
+            ]
+            if sup_tasks:
+                await asyncio.gather(*sup_tasks, return_exceptions=True)
+            for job in active:
+                if not job.terminated and job.done_event.is_set() and job.pid:
+                    alive = (
+                        bool(find_live_group_pids(job.pid, job.proc_start_time))
+                        if (job.proc_start_time is not None and has_linux_proc())
+                        else has_live_group_members(job.pid)
+                    )
+                    if not alive:
+                        job.terminated = True
+                        try:
+                            job.persist(force=True)
+                            job.persisted_terminal = True
+                        except OSError:
+                            pass
+            if not any(
+                (j.supervisor_task is not None and not j.supervisor_task.done())
+                or (j.terminate_task is not None and not j.terminate_task.done())
+                for j in self._jobs.values()
+            ) and not any(not t.done() for t in self._orphan_cancel_tasks.values()):
+                break
+
+        if self._replay_tasks:
+            await asyncio.gather(*list(self._replay_tasks), return_exceptions=True)
+        for job in self._jobs.values():
+            job.close_dir_fd()
         self._reservations.close()
         self._close_state_root_fd()

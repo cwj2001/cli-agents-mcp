@@ -323,90 +323,105 @@ def test_bash_dispatched_resolve_records_applied_files_without_false_positives()
     )
     assert tel.touched_files == []
 
-    # 2. Discarded, help-mode, non-zero exitCode, reject, or errored bash resolve -> no touched files
-    for idx, ev in enumerate(
-        [
-            {
-                "type": "tool_execution_end",
-                "toolCallId": "b1",
-                "toolName": "bash",
-                "isError": False,
-                "result": {
-                    "details": {
-                        "toolCommands": [
-                            {
-                                "tool": "resolve",
-                                "mode": "execute",
-                                "exitCode": 0,
-                                "inner": {
-                                    "action": "discard",
-                                    "sourceToolName": "ast_edit",
-                                    "sourceResultDetails": {"files": ["src/discarded.py"]},
-                                },
+    # 2. Discarded, help-mode, non-zero exitCode, reject, or unapplied preview bash resolve -> no touched files
+    tel.apply_event(
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "b1",
+            "toolName": "bash",
+            "isError": False,
+            "result": {
+                "details": {
+                    "toolCommands": [
+                        {
+                            "tool": "resolve",
+                            "mode": "execute",
+                            "exitCode": 0,
+                            "inner": {
+                                "action": "discard",
+                                "sourceToolName": "ast_edit",
+                                "sourceResultDetails": {"files": ["src/discarded.py"]},
                             },
-                            {
-                                "tool": "resolve",
-                                "mode": "help",
-                                "exitCode": 0,
-                                "inner": {
-                                    "action": "apply",
-                                    "sourceResultDetails": {"files": ["src/help.py"]},
-                                },
+                        },
+                        {
+                            "tool": "resolve",
+                            "mode": "help",
+                            "exitCode": 0,
+                            "inner": {
+                                "action": "apply",
+                                "sourceResultDetails": {"files": ["src/help.py"]},
                             },
-                            {
-                                "tool": "resolve",
-                                "mode": "execute",
-                                "exitCode": 1,
-                                "inner": {
-                                    "action": "apply",
-                                    "sourceResultDetails": {"files": ["src/failed_cmd.py"]},
-                                },
+                        },
+                        {
+                            "tool": "resolve",
+                            "mode": "execute",
+                            "exitCode": 1,
+                            "inner": {
+                                "action": "apply",
+                                "sourceResultDetails": {"files": ["src/failed_cmd.py"]},
                             },
-                            {
-                                "tool": "reject",
-                                "mode": "execute",
-                                "exitCode": 0,
-                                "inner": {
-                                    "action": "discard",
-                                    "sourceResultDetails": {"files": ["src/rejected.py"]},
-                                },
+                        },
+                        {
+                            "tool": "reject",
+                            "mode": "execute",
+                            "exitCode": 0,
+                            "inner": {
+                                "action": "discard",
+                                "sourceResultDetails": {"files": ["src/rejected.py"]},
                             },
-                            {
-                                "tool": "ast_edit",
-                                "mode": "execute",
-                                "exitCode": 0,
-                                "args": {"paths": ["src/preview.py"]},
-                                "inner": {"applied": False, "files": ["src/preview.py"]},
-                            },
-                        ]
-                    }
-                },
+                        },
+                        {
+                            "tool": "ast_edit",
+                            "mode": "execute",
+                            "exitCode": 0,
+                            "args": {"paths": ["src/preview.py"]},
+                            "inner": {"applied": False, "files": ["src/preview.py"]},
+                        },
+                    ]
+                }
             },
-            {
-                "type": "tool_execution_end",
-                "toolCallId": "b2",
-                "toolName": "bash",
-                "isError": True,
-                "result": {
-                    "details": {
-                        "toolCommands": [
-                            {
-                                "tool": "resolve",
-                                "mode": "execute",
-                                "exitCode": 0,
-                                "inner": {
-                                    "action": "apply",
-                                    "sourceResultDetails": {"files": ["src/errored_outer.py"]},
-                                },
-                            }
-                        ]
-                    }
-                },
-            },
-        ]
-    ):
-        tel.apply_event(ev, 2.0 + idx, 0.0)
+        },
+        2.0,
+        0.0,
+    )
     assert tel.touched_files == []
+
+    # 2b. Successful inner bash-dispatched resolve (exitCode==0) STILL records files even when outer bash has isError=True
+    tel.apply_event(
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "b2",
+            "toolName": "bash",
+            "isError": True,
+            "result": {
+                "details": {
+                    "toolCommands": [
+                        {
+                            "tool": "resolve",
+                            "mode": "execute",
+                            "exitCode": 0,
+                            "inner": {
+                                "action": "apply",
+                                "sourceResultDetails": {"files": ["src/applied_before_err.py"]},
+                            },
+                        },
+                        {
+                            "tool": "resolve",
+                            "mode": "execute",
+                            "exitCode": 1,
+                            "inner": {
+                                "action": "apply",
+                                "sourceResultDetails": {"files": ["src/inner_failed.py"]},
+                            },
+                        },
+                    ]
+                }
+            },
+        },
+        3.0,
+        0.0,
+    )
+    assert tel.touched_files == ["src/applied_before_err.py"]
 
     # 3. Applied bash-dispatched resolve + applied bash-dispatched ast_edit -> recorded
     tel.apply_event(
@@ -447,4 +462,37 @@ def test_bash_dispatched_resolve_records_applied_files_without_false_positives()
         4.0,
         0.0,
     )
-    assert tel.touched_files == ["src/from_bash.py", "src/from_bash_2.py", "src/direct_bash_ast.py"]
+    assert tel.touched_files == [
+        "src/applied_before_err.py",
+        "src/from_bash.py",
+        "src/from_bash_2.py",
+        "src/direct_bash_ast.py",
+    ]
+
+
+def test_per_file_results_and_skipped_tool_start_count() -> None:
+    tel = OmpTelemetry()
+    # Multi-file patch result.details.perFileResults with one applied and one failed entry,
+    # AND no prior tool_execution_start (e.g. skipped oversized start event) still increments tool_calls_count!
+    tel.apply_event(
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "p1",
+            "toolName": "edit",
+            "isError": False,
+            "result": {
+                "details": {
+                    "perFileResults": [
+                        {"path": "src/ok1.py", "applied": True},
+                        {"filePath": "src/ok2.py", "success": True},
+                        {"path": "src/failed.py", "applied": False},
+                        {"path": "src/errored.py", "error": "boom"},
+                    ]
+                }
+            },
+        },
+        1.0,
+        0.0,
+    )
+    assert tel.tool_calls_count == 1
+    assert tel.touched_files == ["src/ok1.py", "src/ok2.py"]

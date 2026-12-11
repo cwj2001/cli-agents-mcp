@@ -110,3 +110,55 @@ def test_codex_turn_failed_and_bad_usage() -> None:
     assert tel.apply_event({"type": "turn.failed", "error": {"message": "rate limited"}}, 2.0, 0.0) == "turn_failed"
     assert tel.error_message == "rate limited"
     assert tel.phase == "failed"
+
+
+def test_codex_failed_or_started_file_change_not_recorded_as_touched() -> None:
+    tel = CodexTelemetry()
+    # item.started file_change must NOT prematurely record touched_files
+    tel.apply_event(
+        {
+            "type": "item.started",
+            "item": {
+                "id": "fc-fail",
+                "type": "file_change",
+                "changes": [{"path": "src/failed.py", "kind": "update"}],
+                "status": "in_progress",
+            },
+        },
+        1.0,
+        0.0,
+    )
+    assert tel.touched_files == []
+
+    # item.completed with failed/declined/cancelled/error status must NOT record
+    for i, bad_status in enumerate(("failed", "error", "cancelled", "declined")):
+        tel.apply_event(
+            {
+                "type": "item.completed",
+                "item": {
+                    "id": f"fc-{bad_status}",
+                    "type": "file_change",
+                    "changes": [{"path": f"src/{bad_status}.py", "kind": "update"}],
+                    "status": bad_status,
+                },
+            },
+            2.0 + i,
+            0.0,
+        )
+    assert tel.touched_files == []
+
+    # item.completed with completed status records cleanly
+    tel.apply_event(
+        {
+            "type": "item.completed",
+            "item": {
+                "id": "fc-ok",
+                "type": "file_change",
+                "changes": [{"path": "src/ok.py", "kind": "update"}],
+                "status": "completed",
+            },
+        },
+        10.0,
+        0.0,
+    )
+    assert tel.touched_files == ["src/ok.py"]

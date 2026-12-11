@@ -126,8 +126,6 @@ class CodexTelemetry:
                 started_at=now,
                 last_update_at=now,
             )
-            if itype == "file_change":
-                self._record_changes(item)
             label = f"tool_start {tool_name}" + (f": {summary}" if summary else "")
             self._record_event(elapsed, label)
             return label
@@ -168,7 +166,9 @@ class CodexTelemetry:
             if active is None and itype in ("command_execution", "file_change", "mcp_tool_call", "web_search"):
                 self.tool_calls_count += 1
             if itype == "file_change":
-                self._record_changes(item)
+                fc_status = str(item.get("status") or "").lower()
+                if fc_status not in ("failed", "error", "cancelled", "canceled", "declined"):
+                    self._record_changes(item)
 
             if itype == "command_execution":
                 code = item.get("exit_code")
