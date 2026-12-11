@@ -1,11 +1,11 @@
 # cli-agents-mcp
 
-Lean, zero-bloat async MCP servers for orchestrating terminal coding agent CLIs (**`omp`**, **`codex`**, **`pi`**, **`opencode`**, **`claude`**) from Antigravity (`agy`) or any MCP client.
+Lean, zero-bloat async MCP servers for orchestrating terminal coding agent CLIs (**`omp`**, **`codex`**, **`pi`**, **`opencode`**, **`claude`**, **`agy`**) from Antigravity (`agy`) or any MCP client.
 
 ## Design Principles
 
 - **One repo, one independent MCP server per CLI**: enable/disable each CLI independently in `mcp_config.json` with lazy loading so unused CLIs cost zero schema tokens.
-- **No lowest-common-denominator abstraction**: `runtime.py` shares only process/streaming/watchdog/persistence primitives; each CLI keeps its exact native controls (`omp` thinking/preset/read_only/max_cost/restore, `codex` reasoning_effort/sandbox/worktree/review/output_schema, `pi` thinking/read_only/tools/offline/fork, `opencode` model#variant/agent/read_only/worktree/files/fork, `claude` effort/permission_mode/read_only/tools/max_budget/worktree/fork).
+- **No lowest-common-denominator abstraction**: `runtime.py` shares only process/streaming/watchdog/persistence primitives; each CLI keeps its exact native controls (`omp` thinking/preset/read_only/max_cost/restore, `codex` reasoning_effort/sandbox/worktree/review/output_schema, `pi` thinking/read_only/tools/offline/fork, `opencode` model#variant/agent/read_only/worktree/files/fork, `claude` effort/permission_mode/read_only/tools/max_budget/worktree/fork, `agy` effort/mode/read_only/sandbox/add_dirs/restore).
 - **Zero prompt bloat**: passes `prompt` verbatim via stdin (no wrapper prompts), strips raw JSONL / encrypted thinking signatures from returned telemetry.
 - **Idle-liveness over hard timeout**: keeps running as long as events/stderr arrive; only triggers `stalled` after `idle_timeout_sec` of silence while preserving session/thread IDs for resume.
 - **Hard recursion guard**: `CLI_AGENTS_MCP_CALL_CHAIN` and `CLI_AGENTS_MCP_MAX_DEPTH` (default `2`, with `/proc` ancestor fallback) block cyclic or overly deep nested CLI calls across all adapters.
@@ -19,7 +19,8 @@ src/cli_agents_mcp/
 ├── codex/          # python3 -m cli_agents_mcp.codex
 ├── pi/             # python3 -m cli_agents_mcp.pi
 ├── opencode/       # python3 -m cli_agents_mcp.opencode
-└── claude/         # python3 -m cli_agents_mcp.claude
+├── claude/         # python3 -m cli_agents_mcp.claude
+└── agy/            # python3 -m cli_agents_mcp.agy
 ```
 
 ## Tools
@@ -64,6 +65,14 @@ src/cli_agents_mcp/
 - `claude_status` — live telemetry or job list
 - `claude_resume` — continue (`mode="continue"`), restore (`mode="restore"`), or fork (`mode="fork"`) a session
 - `claude_cancel` — clean process-group termination while keeping `session_id`
+
+### `agy` (`python3 -m cli_agents_mcp.agy`)
+- `agy_models` — model IDs from `agy models`, valid effort/mode options, and non-secret `~/.gemini/antigravity-cli/settings.json` defaults
+- `agy_start` — non-blocking `agy --input-format stream-json --output-format stream-json` run (`model`, `effort`, `read_only` -> `--mode plan`, `mode`, `sandbox`, `dangerously_skip_permissions`, `add_dirs`, `idle_timeout_sec`)
+- `agy_wait` — event-driven wait with live MCP progress updates
+- `agy_status` — live telemetry or job list
+- `agy_resume` — continue (`mode="continue"`) or restore (`mode="restore"`) an existing `conversation_id` (`--resume`)
+- `agy_cancel` — clean process-group termination while keeping `conversation_id`
 
 ## Antigravity (`agy`) Configuration
 
@@ -131,6 +140,23 @@ Add to `~/.gemini/config/mcp_config.json`:
       "tools": {
         "claude_wait": { "background": "always" }
       }
+    }
+  }
+}
+```
+
+## Calling `agy` from Other MCP Clients
+
+For non-`agy` clients (`omp`, `codex`, `claude`, `opencode`, `pi`), register `cli_agents_mcp.agy` (do **not** wire `agy` into `agy`'s own `mcp_config.json`; the built-in recursion guard also blocks self-calls):
+
+```json
+{
+  "agy": {
+    "command": "/home/dev/.local/share/mise/installs/python/latest/bin/python3",
+    "args": ["-m", "cli_agents_mcp.agy"],
+    "env": {
+      "PYTHONPATH": "/home/dev/workspace/agy/cli-agents-mcp/src",
+      "AGY_BIN": "/home/dev/.local/bin/agy"
     }
   }
 }
