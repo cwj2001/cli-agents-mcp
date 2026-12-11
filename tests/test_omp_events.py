@@ -172,3 +172,34 @@ def test_failed_edit_not_recorded_as_touched_file() -> None:
         0.0,
     )
     assert tel.touched_files == ["ok.py"]
+
+
+def test_ast_edit_paths_and_nonterminal_agent_end() -> None:
+    tel = OmpTelemetry()
+    tel.apply_event(
+        {
+            "type": "tool_execution_start",
+            "toolCallId": "a1",
+            "toolName": "ast_edit",
+            "args": {"paths": ["src/a.py", "src/b.py"]},
+        },
+        1.0,
+        0.0,
+    )
+    tel.apply_event(
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "a1",
+            "toolName": "ast_edit",
+            "isError": False,
+            "result": {"details": {"changedFiles": ["src/a.py", "src/c.py"]}},
+        },
+        2.0,
+        0.0,
+    )
+    assert tel.touched_files == ["src/a.py", "src/c.py"]
+
+    label = tel.apply_event({"type": "agent_end", "isTerminal": False, "messages": []}, 3.0, 0.0)
+    assert label == "agent_end (waiting_async)"
+    assert tel.phase == "waiting_async"
+    assert tel.is_terminal is False

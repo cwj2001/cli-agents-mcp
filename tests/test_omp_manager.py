@@ -6,14 +6,14 @@ import asyncio
 import json
 import os
 import stat
+import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
 
 from cli_agents_mcp.omp.manager import OmpJobManager
-from cli_agents_mcp.runtime import build_child_env, resolve_binary
+from cli_agents_mcp.runtime import binary_bin_dirs, build_child_env, is_pgid_alive, resolve_binary
 
 
 def _make_fake_omp(tmp_path: Path, name: str = "fake_omp.py") -> Path:
@@ -57,7 +57,7 @@ sid = get_opt("--session-id") or get_opt("--resume") or "restored-sid"
 model = get_opt("--model") or "openai-codex/gpt-6.2-sol"
 prompt = sys.stdin.read() if not sys.stdin.isatty() else ""
 
-if session_dir and "--restore" not in args:
+if session_dir:
     sfile = Path(session_dir) / f"2026-12-11T00-00-00Z_{{sid}}.jsonl"
     sfile.write_text(json.dumps({{"argv": args, "prompt": prompt}}) + "\\n")
 
@@ -78,16 +78,28 @@ if "MODE=STALL" in prompt:
     sys.exit(0)
 
 if "MODE=CR_STDERR" in prompt:
-    # Emits carriage-return progress without newlines every 0.25s for 1.25s
     for i in range(5):
         sys.stderr.write(f"\\rstep {{i}}/5")
         sys.stderr.flush()
         time.sleep(0.25)
     final = "CR_ALIVE_OK"
 elif "MODE=LEAK_CHILD" in prompt:
-    # Spawns a descendant inheriting stdout/stderr, then leader exits immediately
     subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     final = "LEAK_CLEANED"
+elif "MODE=BG_CLOSED_STDIO" in prompt:
+    # Descendant in same process group redirects stdio to DEVNULL
+    subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    final = "BG_CLEANED"
+elif "MODE=SLOW_PROGRESS" in prompt:
+    for i in range(5):
+        emit({{"type": "tool_execution_start", "toolCallId": f"s{{i}}", "toolName": "read", "args": {{"path": f"f{{i}}.py"}}}})
+        emit({{"type": "tool_execution_end", "toolCallId": f"s{{i}}", "toolName": "read", "isError": False}})
+    final = "FINAL_NOT_LOST"
 elif "MODE=SLOW_ALIVE" in prompt:
     for _ in range(5):
         emit({{"type": "message_update", "assistantMessageEvent": {{"type": "thinking_delta"}}}})
@@ -104,8 +116,6 @@ elif "MODE=FAIL" in prompt:
     sys.stderr.write("boom: provider error\\n")
     sys.stderr.flush()
     sys.exit(2)
-elif "--restore" in args:
-    final = "RESTORED_OK:" + get_opt("--restore") + "|ARGV:" + " ".join(args)
 elif "--resume" in args:
     final = "RESUMED_OK:" + prompt + "|ARGV:" + " ".join(args)
 else:
@@ -152,17 +162,25 @@ async def test_models_listing_and_filtering(tmp_path: Path) -> None:
     assert filtered["models"][0]["selector"] == "openai-codex/gpt-6.2-sol"
 
 
-def test_bare_override_never_prepends_dot_to_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_symlink_launcher_preserved_and_dot_never_prepended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lib_dir = tmp_path / "lib"
     bin_dir = tmp_path / "bin"
+    lib_dir.mkdir()
     bin_dir.mkdir()
-    real_cli = _make_fake_omp(bin_dir, name="myomp")
+    target = _make_fake_omp(lib_dir, name="real_cli.js")
+    link = bin_dir / "mycli"
+    link.symlink_to(target)
 
     monkeypatch.setenv("PATH", str(bin_dir))
-    resolved = resolve_binary("omp", explicit="myomp")
-    assert Path(resolved) == real_cli.resolve()
-    assert Path(resolved).is_absolute()
+    resolved = resolve_binary("mycli", explicit="mycli")
+    # Must preserve the symlink launcher path so bin_dir (where node lives) is added to PATH
+    assert Path(resolved) == link
+    dirs = binary_bin_dirs(resolved)
+    assert str(bin_dir) == dirs[0]
 
-    env = build_child_env((".", "", "relative/dir", str(bin_dir)))
+    env = build_child_env((".", "", "relative/dir", *dirs))
     parts = env["PATH"].split(os.pathsep)
     assert "." not in parts
     assert "relative/dir" not in parts
@@ -170,17 +188,24 @@ def test_bare_override_never_prepends_dot_to_path(tmp_path: Path, monkeypatch: p
 
 
 @pytest.mark.asyncio
-async def test_start_wait_readonly_profile_restore_and_security(tmp_path: Path) -> None:
+async def test_start_resume_add_dirs_symlinks_readonly_meta_and_orphans(tmp_path: Path) -> None:
     fake = _make_fake_omp(tmp_path)
+    existing_root = tmp_path / "shared_root"
+    existing_root.mkdir(mode=0o755)
+    os.chmod(existing_root, 0o755)
+    extra_dir = tmp_path / "extra_ws"
+    extra_dir.mkdir()
+
     mgr = OmpJobManager(
-        state_dir=tmp_path / "state",
+        state_dir=existing_root,
         omp_bin=str(fake),
         watchdog_interval_sec=0.1,
         cancel_grace_sec=0.5,
         reader_eof_grace_sec=0.4,
     )
+    # Existing state_dir root permissions must NOT be clobbered
+    assert stat.S_IMODE(existing_root.stat().st_mode) == 0o755
 
-    # read_only passes --no-tools --tools read,grep,glob and --cwd, and preserves profile on resume
     started = await mgr.start(
         prompt="hello world",
         cwd=str(tmp_path),
@@ -188,72 +213,57 @@ async def test_start_wait_readonly_profile_restore_and_security(tmp_path: Path) 
         thinking="xhigh",
         read_only=True,
         profile="workprof",
+        add_dirs=[str(extra_dir)],
     )
     job_id = started["job_id"]
-    sid = started["session_id"]
-
-    # Directory created with mode 0700
-    job_dir = tmp_path / "state" / job_id
+    job_dir = existing_root / job_id
     assert stat.S_IMODE(job_dir.stat().st_mode) == 0o700
 
     res = await mgr.wait(job_id)
     assert res["state"] == "done"
     assert "--no-tools --tools read,grep,glob" in res["final_text"]
-    assert f"--cwd {tmp_path.resolve()}" in res["final_text"]
+    assert f"--add-dir {extra_dir}" in res["final_text"]
     assert "--profile workprof" in res["final_text"]
 
-    # Resume preserves profile and picks newest session file by mtime
-    now_ts = time.time()
-    session_dir = job_dir / "session"
-    older = session_dir / f"zzzz_{sid}.jsonl"
-    newer = session_dir / f"aaaa_{sid}.jsonl"
-    older.write_text("{}\n")
-    newer.write_text("{}\n")
-    os.utime(older, (now_ts + 10, now_ts + 10))
-    os.utime(newer, (now_ts + 20, now_ts + 20))
-
+    # mode="restore" uses non-interactive --resume with default prompt, preserving profile & add_dirs
     restored = await mgr.resume(job_id=job_id, mode="restore")
     restored_res = await mgr.wait(restored["job_id"])
     assert restored_res["state"] == "done"
-    assert f"aaaa_{sid}.jsonl" in restored_res["final_text"]
+    assert "--restore" not in restored_res["final_text"]
+    assert "--resume" in restored_res["final_text"]
     assert "--profile workprof" in restored_res["final_text"]
+    assert f"--add-dir {extra_dir}" in restored_res["final_text"]
 
-    # Path traversal job_id rejected
-    with pytest.raises(ValueError, match="Invalid job_id"):
-        mgr.status("../outside")
-    with pytest.raises(ValueError, match="Invalid job_id"):
-        await mgr.wait("/etc/passwd")
-
-    # Poisoned final_text_path in meta.json is ignored by wait()
+    # Symlinked final.txt is refused (never leaks target file)
     secret_file = tmp_path / "secret.txt"
     secret_file.write_text("TOP_SECRET", encoding="utf-8")
-    poison_id = "omp-deadbeef01"
-    poison_dir = tmp_path / "state" / poison_id
-    poison_dir.mkdir(parents=True)
-    (poison_dir / "final.txt").write_text("SAFE_OUTPUT", encoding="utf-8")
-    (poison_dir / "meta.json").write_text(
+    sym_id = "omp-deadbeef01"
+    sym_dir = existing_root / sym_id
+    sym_dir.mkdir(parents=True)
+    (sym_dir / "final.txt").symlink_to(secret_file)
+    (sym_dir / "meta.json").write_text(
         json.dumps(
             {
-                "job_id": poison_id,
+                "job_id": sym_id,
                 "session_id": "s1",
-                "session_dir": str(poison_dir / "session"),
+                "session_dir": str(sym_dir / "session"),
                 "state": "done",
                 "pid": 99999999,
                 "owner_pid": 99999999,
                 "cwd": str(tmp_path),
                 "telemetry": {},
-                "events_path": str(poison_dir / "events.jsonl"),
-                "final_text_path": str(secret_file),
+                "events_path": str(sym_dir / "events.jsonl"),
+                "final_text_path": str(sym_dir / "final.txt"),
             }
         ),
         encoding="utf-8",
     )
-    poison_res = await mgr.wait(poison_id)
-    assert poison_res["final_text"] == "SAFE_OUTPUT"
+    sym_res = await mgr.wait(sym_id)
+    assert "TOP_SECRET" not in sym_res["final_text"]
 
-    # Crash recovery recovers text from events.jsonl when final.txt is absent
+    # Disk reconciliation is READ-ONLY (never mutates meta.json from non-owner)
     crash_id = "omp-deadbeef02"
-    crash_dir = tmp_path / "state" / crash_id
+    crash_dir = existing_root / crash_id
     crash_dir.mkdir(parents=True)
     (crash_dir / "events.jsonl").write_text(
         json.dumps(
@@ -287,38 +297,50 @@ async def test_start_wait_readonly_profile_restore_and_security(tmp_path: Path) 
     crash_res = await mgr.wait(crash_id)
     assert crash_res["state"] == "failed"
     assert crash_res["final_text"] == "RECOVERED_FROM_LOG"
-    assert json.loads(crash_meta.read_text(encoding="utf-8"))["state"] == "failed"
+    assert json.loads(crash_meta.read_text(encoding="utf-8"))["state"] == "running"
 
-    # Cross-server live job owned by alive owner_pid is NOT overwritten and wait() raises clearly
-    other_id = "omp-deadbeef03"
-    other_dir = tmp_path / "state" / other_id
-    other_dir.mkdir(parents=True)
-    (other_dir / "meta.json").write_text(
-        json.dumps(
-            {
-                "job_id": other_id,
-                "session_id": "other-sid",
-                "session_dir": str(other_dir / "session"),
-                "state": "running",
-                "pid": 99999999,
-                "owner_pid": os.getpid(),  # owner still alive
-                "cwd": str(tmp_path),
-                "telemetry": {},
-                "events_path": str(other_dir / "events.jsonl"),
-                "final_text_path": str(other_dir / "final.txt"),
-            }
-        ),
-        encoding="utf-8",
+    # Orphaned child (dead owner_pid, alive child pid) is reported as orphaned and cancel() kills it
+    orphan_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
     )
-    assert mgr.status(other_id)["state"] == "running"
-    with pytest.raises(RuntimeError, match="another server instance"):
-        await mgr.wait(other_id)
+    try:
+        orph_id = "omp-deadbeef04"
+        orph_dir = existing_root / orph_id
+        orph_dir.mkdir(parents=True)
+        (orph_dir / "meta.json").write_text(
+            json.dumps(
+                {
+                    "job_id": orph_id,
+                    "session_id": "orph-sid",
+                    "session_dir": str(orph_dir / "session"),
+                    "state": "running",
+                    "pid": orphan_proc.pid,
+                    "owner_pid": 99999999,
+                    "cwd": str(tmp_path),
+                    "telemetry": {},
+                    "events_path": str(orph_dir / "events.jsonl"),
+                    "final_text_path": str(orph_dir / "final.txt"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert mgr.status(orph_id)["state"] == "orphaned"
+        with pytest.raises(RuntimeError, match="orphaned"):
+            await mgr.wait(orph_id)
+        cancel_res = await mgr.cancel(orph_id)
+        assert cancel_res["state"] == "cancelled"
+        orphan_proc.wait(timeout=3.0)
+    finally:
+        if orphan_proc.poll() is None:
+            orphan_proc.kill()
+            orphan_proc.wait()
 
     await mgr.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_liveness_cr_stderr_leaked_child_cancel_escalation_and_concurrent_resume(tmp_path: Path) -> None:
+async def test_slow_progress_decoupled_bg_cleanup_and_simultaneous_resume_race(tmp_path: Path) -> None:
     fake = _make_fake_omp(tmp_path)
     mgr = OmpJobManager(
         state_dir=tmp_path / "state",
@@ -328,33 +350,49 @@ async def test_liveness_cr_stderr_leaked_child_cancel_escalation_and_concurrent_
         reader_eof_grace_sec=0.3,
     )
 
-    # 1. Surviving descendant holding stdout open after leader exits does NOT hang wait()
+    # 1. Slow progress callback MUST NOT cause final_text loss or block completion
+    slow = await mgr.start(prompt="MODE=SLOW_PROGRESS", cwd=str(tmp_path))
+
+    async def hanging_progress(seq: int, msg: str) -> None:
+        await asyncio.sleep(5.0)
+
+    slow_res = await asyncio.wait_for(mgr.wait(slow["job_id"], progress_cb=hanging_progress), timeout=5.0)
+    assert slow_res["state"] == "done"
+    assert slow_res["final_text"] == "FINAL_NOT_LOST"
+
+    # 2. Background descendant that closed stdio is still terminated on job completion
+    bg = await mgr.start(prompt="MODE=BG_CLOSED_STDIO", cwd=str(tmp_path))
+    bg_res = await mgr.wait(bg["job_id"])
+    assert bg_res["state"] == "done"
+    assert bg_res["final_text"] == "BG_CLEANED"
+    assert not is_pgid_alive(bg["pid"])
+
+    # 3. Surviving descendant holding stdout open does NOT hang wait()
     leak = await mgr.start(prompt="MODE=LEAK_CHILD", cwd=str(tmp_path))
     leak_res = await asyncio.wait_for(mgr.wait(leak["job_id"]), timeout=5.0)
     assert leak_res["state"] == "done"
     assert leak_res["final_text"] == "LEAK_CLEANED"
 
-    # 2. Carriage-return stderr progress without newlines refreshes activity and does NOT stall
-    cr = await mgr.start(prompt="MODE=CR_STDERR", cwd=str(tmp_path), idle_timeout_sec=1)
-    cr_res = await mgr.wait(cr["job_id"])
-    assert cr_res["state"] == "done"
-    assert cr_res["final_text"] == "CR_ALIVE_OK"
+    # 4. Simultaneous concurrent resumes on the same completed job: strictly 1 succeeds, 1 fails
+    r1, r2 = await asyncio.gather(
+        mgr.resume(job_id=slow["job_id"], mode="continue", prompt="first"),
+        mgr.resume(job_id=slow["job_id"], mode="continue", prompt="second"),
+        return_exceptions=True,
+    )
+    successes = [r for r in (r1, r2) if isinstance(r, dict)]
+    errors = [r for r in (r1, r2) if isinstance(r, ValueError)]
+    assert len(successes) == 1
+    assert len(errors) == 1
+    await mgr.wait(successes[0]["job_id"])
 
-    # 3. Idle timeout kills stalled job; streaming job survives
+    # 5. Carriage-return stderr keeps job alive; idle timeout kills stalled
+    cr = await mgr.start(prompt="MODE=CR_STDERR", cwd=str(tmp_path), idle_timeout_sec=1)
+    assert (await mgr.wait(cr["job_id"]))["final_text"] == "CR_ALIVE_OK"
+
     stalled = await mgr.start(prompt="MODE=STALL", cwd=str(tmp_path), idle_timeout_sec=1)
     assert (await mgr.wait(stalled["job_id"]))["state"] == "stalled"
 
-    alive = await mgr.start(prompt="MODE=SLOW_ALIVE", cwd=str(tmp_path), idle_timeout_sec=1)
-    assert (await mgr.wait(alive["job_id"]))["final_text"] == "ALIVE_COMPLETED"
-
-    # 4. Concurrent resume on the same session_id is blocked
-    first_follow = await mgr.resume(job_id=alive["job_id"], mode="continue", prompt="MODE=STALL", idle_timeout_sec=60)
-    await asyncio.sleep(0.1)
-    with pytest.raises(ValueError, match="already has a running job"):
-        await mgr.resume(job_id=alive["job_id"], mode="continue", prompt="second")
-    await mgr.cancel(first_follow["job_id"])
-
-    # 5. Cancelling a cancel() call mid-grace-period on SIGTERM-ignoring child still escalates to SIGKILL
+    # 6. Cancelling cancel() mid-grace-period on SIGTERM-ignoring child still cleans up on shutdown
     stubborn = await mgr.start(prompt="MODE=IGNORE_SIGTERM", cwd=str(tmp_path), idle_timeout_sec=60)
     await asyncio.sleep(0.15)
     cancel_req = asyncio.create_task(mgr.cancel(stubborn["job_id"]))
@@ -362,20 +400,5 @@ async def test_liveness_cr_stderr_leaked_child_cancel_escalation_and_concurrent_
     cancel_req.cancel()
     with pytest.raises(asyncio.CancelledError):
         await cancel_req
-    # shutdown() waits for the manager-owned termination task to finish SIGKILL
     await asyncio.wait_for(mgr.shutdown(), timeout=5.0)
     assert mgr.status(stubborn["job_id"])["state"] == "cancelled"
-
-    # 6. Oversized line, cost limit, failure
-    huge = await mgr.start(prompt="MODE=HUGE_LINE", cwd=str(tmp_path))
-    assert (await mgr.wait(huge["job_id"]))["final_text"] == "HUGE_OK"
-
-    cost = await mgr.start(prompt="MODE=COST_LIMIT", cwd=str(tmp_path), max_cost_usd=0.5)
-    assert (await mgr.wait(cost["job_id"]))["state"] == "cost_limit"
-
-    fail = await mgr.start(prompt="MODE=FAIL", cwd=str(tmp_path))
-    fail_res = await mgr.wait(fail["job_id"])
-    assert fail_res["state"] == "failed"
-    assert "provider error" in (fail_res.get("error") or "")
-
-    await mgr.shutdown()

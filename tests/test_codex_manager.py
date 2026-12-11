@@ -172,12 +172,27 @@ async def test_codex_start_review_resume_profile_schema_and_security(tmp_path: P
     assert "exec -p ci-prof resume" in resumed_res["final_text"]
     assert "tid-new-1" in resumed_res["final_text"]
 
-    # 3. Concurrent resume on same thread_id is rejected
-    busy = await mgr.resume(job_id=started["job_id"], prompt="MODE=STALL", idle_timeout_sec=60)
-    await asyncio.sleep(0.1)
-    with pytest.raises(ValueError, match="already has a running job"):
-        await mgr.resume(job_id=started["job_id"], prompt="another")
-    await mgr.cancel(busy["job_id"])
+    # 3. Simultaneous concurrent resumes on same thread_id: strictly 1 succeeds, 1 raises ValueError
+    r1, r2 = await asyncio.gather(
+        mgr.resume(job_id=started["job_id"], prompt="first follow"),
+        mgr.resume(job_id=started["job_id"], prompt="second follow"),
+        return_exceptions=True,
+    )
+    successes = [r for r in (r1, r2) if isinstance(r, dict)]
+    errors = [r for r in (r1, r2) if isinstance(r, ValueError)]
+    assert len(successes) == 1
+    assert len(errors) == 1
+    await mgr.wait(successes[0]["job_id"])
+
+    # 3b. Slow progress callback does not lose final output
+    slow = await mgr.start(prompt="slow check", cwd=str(repo))
+
+    async def slow_cb(seq: int, msg: str) -> None:
+        await asyncio.sleep(5.0)
+
+    slow_res = await asyncio.wait_for(mgr.wait(slow["job_id"], progress_cb=slow_cb), timeout=5.0)
+    assert slow_res["state"] == "done"
+    assert "EXEC_OK:slow check" in slow_res["final_text"]
 
     # 4. Review rejects prompt combined with explicit target
     rev = await mgr.review(cwd=str(repo), uncommitted=True, model="gpt-6.2-astra", reasoning_effort="high")

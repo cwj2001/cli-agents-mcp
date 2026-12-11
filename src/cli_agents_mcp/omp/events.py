@@ -25,18 +25,45 @@ def summarize_tool_args(tool_name: str, args: Any) -> str:
     for key in ("path", "file_path", "file", "target", "pattern", "query", "url"):
         if key in args and args[key]:
             return truncate_text(str(args[key]), TOOL_ARG_SUMMARY_LIMIT)
+    if isinstance(args.get("paths"), list) and args["paths"]:
+        joined = ", ".join(str(p) for p in args["paths"][:4] if p)
+        if joined:
+            return truncate_text(joined, TOOL_ARG_SUMMARY_LIMIT)
     first_k = next(iter(args))
     return truncate_text(f"{first_k}={args[first_k]}", TOOL_ARG_SUMMARY_LIMIT)
 
 
-def _extract_mutated_path(args: Any) -> str | None:
+def _extract_mutated_paths(args: Any) -> list[str]:
     if not isinstance(args, dict):
-        return None
+        return []
+    found: list[str] = []
     for key in ("path", "file_path", "file", "target"):
         val = args.get(key)
-        if isinstance(val, str) and val:
-            return val
-    return None
+        if isinstance(val, str) and val and val not in found:
+            found.append(val)
+    paths = args.get("paths")
+    if isinstance(paths, list):
+        for item in paths:
+            if isinstance(item, str) and item and item not in found:
+                found.append(item)
+    return found
+
+
+def _extract_paths_from_result(result: Any) -> list[str]:
+    """Also extract changed file paths from structured tool result details (e.g. ast_edit)."""
+    if not isinstance(result, dict):
+        return []
+    details = result.get("details")
+    if not isinstance(details, dict):
+        return []
+    found: list[str] = []
+    for key in ("changedFiles", "files", "paths"):
+        vals = details.get(key)
+        if isinstance(vals, list):
+            for v in vals:
+                if isinstance(v, str) and v and v not in found:
+                    found.append(v)
+    return found
 
 
 def extract_text_from_content(content: Any) -> str:
@@ -73,7 +100,7 @@ class ActiveTool:
     summary: str
     started_at: float
     last_update_at: float
-    mutated_path: str | None = None
+    mutated_paths: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -171,7 +198,7 @@ class OmpTelemetry:
             tool_name = str(ev.get("toolName") or "tool")
             args = ev.get("args")
             summary = summarize_tool_args(tool_name, args)
-            mutated = _extract_mutated_path(args) if tool_name in FILE_MUTATING_TOOLS else None
+            mutated = _extract_mutated_paths(args) if tool_name in FILE_MUTATING_TOOLS else []
             self.tool_calls_count += 1
             self.phase = f"tool:{tool_name}"
             self.active_tools[call_id] = ActiveTool(
@@ -180,7 +207,7 @@ class OmpTelemetry:
                 summary=summary,
                 started_at=now,
                 last_update_at=now,
-                mutated_path=mutated,
+                mutated_paths=mutated,
             )
             label = f"tool_start {tool_name}" + (f": {summary}" if summary else "")
             self._record_event(elapsed, label)
@@ -198,9 +225,12 @@ class OmpTelemetry:
             active = self.active_tools.pop(call_id, None)
             dur = (now - active.started_at) if active else 0.0
             is_error = bool(ev.get("isError"))
-            if not is_error and active and active.mutated_path:
-                if active.mutated_path not in self.touched_files:
-                    self.touched_files.append(active.mutated_path)
+            if not is_error and tool_name in FILE_MUTATING_TOOLS:
+                result_paths = _extract_paths_from_result(ev.get("result"))
+                paths_to_add = result_paths or (active.mutated_paths if active else [])
+                for p in paths_to_add:
+                    if p not in self.touched_files:
+                        self.touched_files.append(p)
             status = "err" if is_error else "ok"
             label = f"tool_end {tool_name} ({status}, {dur:.1f}s)"
             self._record_event(elapsed, label)
@@ -238,13 +268,14 @@ class OmpTelemetry:
 
         if ev_type == "agent_end":
             self.is_terminal = bool(ev.get("isTerminal", True))
-            self.phase = "finished"
+            self.phase = "finished" if self.is_terminal else "waiting_async"
             txt = extract_final_text(ev.get("messages"))
             if txt:
                 self.final_text = txt
                 self.last_text_preview = truncate_text(txt, TEXT_PREVIEW_LIMIT)
-            self._record_event(elapsed, "agent_end")
-            return "agent_end"
+            label = "agent_end" if self.is_terminal else "agent_end (waiting_async)"
+            self._record_event(elapsed, label)
+            return label
 
         return None
 

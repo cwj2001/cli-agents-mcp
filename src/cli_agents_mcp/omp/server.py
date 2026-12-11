@@ -141,7 +141,8 @@ async def omp_resume(
 ) -> dict[str, Any]:
     """Resume an omp job's session. Returns a new job_id to pass to omp_wait.
 
-    mode='continue' sends a follow-up prompt (--resume). mode='restore' recovers an interrupted or stalled turn (--restore).
+    mode='continue' sends a follow-up prompt. mode='restore' resumes an interrupted/stalled session via --resume
+    with an automatic continuation prompt if prompt is omitted.
     """
     return await _get_manager(ctx).resume(
         job_id=job_id,

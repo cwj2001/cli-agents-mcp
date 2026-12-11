@@ -19,19 +19,26 @@ from ..runtime import (
     FINAL_TEXT_INLINE_LIMIT,
     MAX_CACHED_TERMINAL_JOBS,
     PROGRESS_CALLBACK_TIMEOUT_SEC,
+    PROGRESS_QUEUE_MAXSIZE,
     STDERR_MAX_LINE_BYTES,
     STDERR_TAIL_LIMIT,
     TERMINAL_STATES,
     ProgressCallback,
     atomic_write_json,
+    atomic_write_text,
+    binary_bin_dirs,
     build_child_env,
     drain_readers_after_exit,
     ensure_private_dir,
+    ensure_state_root,
     is_pid_alive,
     iter_stream_lines,
+    open_append_nofollow,
+    read_text_nofollow,
     resolve_binary,
     resolve_job_dir,
     terminate_pgid,
+    wait_for_leader_exit,
 )
 from .events import CodexTelemetry
 
@@ -40,11 +47,14 @@ VALID_SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access")
 
 
 def _recover_thread_id_from_events(events_path: Path) -> str | None:
-    """Recover thread_id from events.jsonl if the server crashed before persisting meta.json."""
-    if not events_path.is_file():
+    """Recover thread_id from events.jsonl without following symlinks."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(events_path, flags)
+    except OSError:
         return None
     try:
-        with events_path.open("r", encoding="utf-8", errors="replace") as f:
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -83,6 +93,7 @@ class CodexJob:
     started_at: float = field(default_factory=time.time)
     last_activity_at: float = field(default_factory=time.time)
     finished_at: float | None = None
+    persisted_terminal: bool = False
     telemetry: CodexTelemetry = field(default_factory=CodexTelemetry)
     stderr_tail: deque[str] = field(default_factory=lambda: deque(maxlen=STDERR_TAIL_LIMIT))
     proc: asyncio.subprocess.Process | None = field(default=None, repr=False)
@@ -173,7 +184,7 @@ class CodexJobManager:
             )
         )
         self.state_dir = (Path(state_dir) if state_dir is not None else default_dir).expanduser().resolve()
-        ensure_private_dir(self.state_dir)
+        ensure_state_root(self.state_dir)
         self._explicit_codex_bin = codex_bin
         self._codex_home = (
             Path(codex_home).expanduser().resolve()
@@ -184,6 +195,7 @@ class CodexJobManager:
         self.cancel_grace_sec = cancel_grace_sec
         self.reader_eof_grace_sec = reader_eof_grace_sec
         self._jobs: dict[str, CodexJob] = {}
+        self._active_threads: set[str] = set()
 
     def _codex_bin(self) -> str:
         return resolve_binary(
@@ -197,13 +209,14 @@ class CodexJobManager:
         )
 
     def _child_env(self, codex_bin: str) -> dict[str, str]:
-        return build_child_env((str(Path(codex_bin).parent),))
+        return build_child_env(binary_bin_dirs(codex_bin))
 
     def _evict_old_terminal_jobs(self) -> None:
         terminal = [
             j
             for j in self._jobs.values()
-            if j.state in TERMINAL_STATES
+            if j.persisted_terminal
+            and j.state in TERMINAL_STATES
             and j.done_event.is_set()
             and (j.supervisor_task is None or j.supervisor_task.done())
             and (j.terminate_task is None or j.terminate_task.done())
@@ -481,8 +494,10 @@ class CodexJobManager:
         prior = self._load_job_meta(job_id)
         if prior is None:
             raise ValueError(f"Unknown job_id: {job_id}")
-        if prior.get("state") == "running":
-            raise ValueError(f"Job '{job_id}' is still running; wait or cancel before resuming.")
+        if prior.get("state") in ("running", "orphaned"):
+            raise ValueError(
+                f"Job '{job_id}' is '{prior.get('state')}'; wait or cancel before resuming."
+            )
 
         thread_id = (
             prior.get("thread_id")
@@ -491,12 +506,11 @@ class CodexJobManager:
         )
         if not thread_id:
             raise ValueError(f"Job '{job_id}' has no recorded Codex thread_id to resume.")
-
-        for active in self._jobs.values():
-            if active.state == "running" and str(thread_id) in {active.thread_id, active.telemetry.thread_id}:
-                raise ValueError(
-                    f"Thread '{thread_id}' already has a running job ('{active.job_id}'); wait or cancel it first."
-                )
+        tid_str = str(thread_id)
+        if tid_str in self._active_threads:
+            raise ValueError(
+                f"Thread '{tid_str}' already has an active job in this server; wait or cancel it first."
+            )
 
         eff_cwd = str(prior["cwd"])
         eff_model = model if model is not None else prior.get("requested_model")
@@ -540,8 +554,10 @@ class CodexJobManager:
             argv.extend(["-m", eff_model])
         if eff_effort:
             argv.extend(["-c", f'model_reasoning_effort="{eff_effort}"'])
-        argv.extend([str(thread_id), "-"])
+        argv.extend([tid_str, "-"])
 
+        # Reserve synchronously before any await so concurrent resumes cannot race past the guard.
+        self._active_threads.add(tid_str)
         return await self._launch_job(
             codex_bin=codex_bin,
             argv=argv,
@@ -556,7 +572,7 @@ class CodexJobManager:
             profile=eff_profile,
             idle_timeout_sec=eff_idle,
             parent_job_id=job_id,
-            thread_id=str(thread_id),
+            thread_id=tid_str,
         )
 
     async def _launch_job(
@@ -577,18 +593,18 @@ class CodexJobManager:
         parent_job_id: str | None = None,
         thread_id: str | None = None,
     ) -> dict[str, Any]:
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            cwd=cwd,
-            stdin=asyncio.subprocess.PIPE if prompt is not None else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=self._child_env(codex_bin),
-            start_new_session=True,
-            limit=DEFAULT_STREAM_LIMIT,
-        )
-
+        proc: asyncio.subprocess.Process | None = None
         try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                cwd=cwd,
+                stdin=asyncio.subprocess.PIPE if prompt is not None else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=self._child_env(codex_bin),
+                start_new_session=True,
+                limit=DEFAULT_STREAM_LIMIT,
+            )
             now = time.time()
             job = CodexJob(
                 job_id=job_id,
@@ -614,7 +630,10 @@ class CodexJobManager:
             job.supervisor_task = asyncio.create_task(self._supervise_job(job, prompt=prompt))
         except BaseException:
             self._jobs.pop(job_id, None)
-            await terminate_pgid(proc.pid, proc=proc, grace_sec=1.0)
+            if thread_id:
+                self._active_threads.discard(thread_id)
+            if proc is not None:
+                await terminate_pgid(proc.pid, proc=proc, grace_sec=1.0)
             raise
 
         return {
@@ -640,22 +659,39 @@ class CodexJobManager:
             )
         return job.terminate_task
 
-    async def _notify_progress(self, job: CodexJob, message: str) -> None:
-        job.progress_seq += 1
-        seq = job.progress_seq
-        for cb in list(job.progress_callbacks):
-            try:
-                await asyncio.wait_for(cb(seq, message), timeout=PROGRESS_CALLBACK_TIMEOUT_SEC)
-            except Exception:
-                pass
-
     async def _supervise_job(self, job: CodexJob, *, prompt: str | None) -> None:
         proc = job.proc
         assert proc is not None and proc.stdout is not None and proc.stderr is not None
         pgid = proc.pid
+        progress_q: asyncio.Queue[tuple[int, str]] = asyncio.Queue(maxsize=PROGRESS_QUEUE_MAXSIZE)
+        reserved_threads: set[str] = set()
+        if job.thread_id:
+            reserved_threads.add(job.thread_id)
 
         def touch_activity() -> None:
             job.last_activity_at = time.time()
+
+        def enqueue_progress(message: str) -> None:
+            job.progress_seq += 1
+            item = (job.progress_seq, message)
+            if progress_q.full():
+                try:
+                    progress_q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                progress_q.put_nowait(item)
+            except asyncio.QueueFull:
+                pass
+
+        async def pump_progress() -> None:
+            while True:
+                seq, message = await progress_q.get()
+                for cb in list(job.progress_callbacks):
+                    try:
+                        await asyncio.wait_for(cb(seq, message), timeout=PROGRESS_CALLBACK_TIMEOUT_SEC)
+                    except Exception:
+                        pass
 
         async def feed_stdin() -> None:
             if prompt is None or proc.stdin is None:
@@ -672,10 +708,7 @@ class CodexJobManager:
                     pass
 
         async def read_stdout() -> None:
-            try:
-                raw_f = job.events_path.open("ab")
-            except OSError:
-                raw_f = None
+            raw_f = open_append_nofollow(job.events_path)
             try:
                 async for line in iter_stream_lines(
                     proc.stdout,
@@ -700,22 +733,22 @@ class CodexJobManager:
                     first_thread = bool(job.telemetry.thread_id and not job.thread_id)
                     if first_thread:
                         job.thread_id = job.telemetry.thread_id
+                        assert job.thread_id is not None
+                        self._active_threads.add(job.thread_id)
+                        reserved_threads.add(job.thread_id)
                     if first_thread or milestone:
                         try:
                             job.persist(force=first_thread)
                         except OSError:
                             pass
                     if milestone:
-                        await self._notify_progress(job, milestone)
+                        enqueue_progress(milestone)
             finally:
                 if raw_f is not None:
                     raw_f.close()
 
         async def read_stderr() -> None:
-            try:
-                err_f = job.stderr_path.open("ab")
-            except OSError:
-                err_f = None
+            err_f = open_append_nofollow(job.stderr_path)
             try:
                 async for line in iter_stream_lines(
                     proc.stderr,
@@ -753,11 +786,12 @@ class CodexJobManager:
                         job.persist(force=True)
                     except OSError:
                         pass
+                    enqueue_progress(f"stalled after {idle_sec:.0f}s idle")
                     term_task = self._ensure_terminate_task(job)
                     await asyncio.shield(term_task)
-                    await self._notify_progress(job, f"stalled after {idle_sec:.0f}s idle")
                     return
 
+        progress_task = asyncio.create_task(pump_progress())
         stdin_task = asyncio.create_task(feed_stdin())
         stdout_task = asyncio.create_task(read_stdout())
         stderr_task = asyncio.create_task(read_stderr())
@@ -765,9 +799,10 @@ class CodexJobManager:
 
         try:
             try:
-                exit_code = await proc.wait()
+                exit_code = await wait_for_leader_exit(proc)
                 await drain_readers_after_exit(
                     pgid,
+                    proc,
                     [stdout_task, stderr_task],
                     eof_grace_sec=self.reader_eof_grace_sec,
                     kill_grace_sec=min(1.0, self.cancel_grace_sec),
@@ -775,23 +810,19 @@ class CodexJobManager:
             finally:
                 watchdog_task.cancel()
                 stdin_task.cancel()
-                await asyncio.gather(watchdog_task, stdin_task, return_exceptions=True)
+                progress_task.cancel()
+                await asyncio.gather(watchdog_task, stdin_task, progress_task, return_exceptions=True)
 
             job.exit_code = exit_code
             job.finished_at = time.time()
 
-            final_text = ""
-            if job.last_message_path.is_file():
-                try:
-                    final_text = job.last_message_path.read_text(encoding="utf-8").strip()
-                except OSError:
-                    pass
+            final_text = read_text_nofollow(job.last_message_path).strip()
             if not final_text:
                 final_text = job.telemetry.final_text
             if final_text:
                 job.telemetry.final_text = final_text
                 try:
-                    job.final_text_path.write_text(final_text, encoding="utf-8")
+                    atomic_write_text(job.final_text_path, final_text)
                 except OSError as exc:
                     job.error = job.error or f"Warning: failed to write final.txt ({exc})"
 
@@ -805,6 +836,7 @@ class CodexJobManager:
 
             try:
                 job.persist(force=True)
+                job.persisted_terminal = True
             except OSError as exc:
                 job.error = (
                     f"{job.error}; failed to persist meta.json ({exc})"
@@ -818,40 +850,52 @@ class CodexJobManager:
                 job.finished_at = time.time()
             raise
         finally:
+            for tid in reserved_threads:
+                self._active_threads.discard(tid)
+            if job.thread_id:
+                self._active_threads.discard(job.thread_id)
+            if job.telemetry.thread_id:
+                self._active_threads.discard(job.telemetry.thread_id)
             job.done_event.set()
             self._evict_old_terminal_jobs()
 
     def _load_job_meta(self, job_id: str) -> dict[str, Any] | None:
+        """Read-only lookup of job metadata (in-memory first, then disk without mutating files)."""
         job_dir = resolve_job_dir(self.state_dir, job_id, "codex")
         if job_id in self._jobs:
             return self._jobs[job_id].to_meta()
-        meta_path = job_dir / "meta.json"
-        if not meta_path.is_file():
+        raw = read_text_nofollow(job_dir / "meta.json")
+        if not raw:
             return None
         try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            meta = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(meta, dict):
             return None
         if meta.get("state") == "running":
             child_alive = is_pid_alive(meta.get("pid"))
             owner_pid = meta.get("owner_pid")
             owner_alive = is_pid_alive(owner_pid) if owner_pid else False
-            if not child_alive and not owner_alive:
-                meta["state"] = "failed"
-                meta["finished_at"] = meta.get("finished_at") or time.time()
-                meta["error"] = (
-                    meta.get("error")
-                    or "Process is no longer alive (server may have restarted). Use codex_resume if thread_id exists."
-                )
-                meta["idle_sec"] = 0.0
-                try:
-                    atomic_write_json(meta_path, meta)
-                except OSError:
-                    pass
+            if not owner_alive:
+                if child_alive:
+                    meta["state"] = "orphaned"
+                    meta["error"] = (
+                        meta.get("error")
+                        or f"Owner MCP server exited while child pid={meta.get('pid')} is still alive. "
+                        f"Call codex_cancel(job_id='{job_id}') to terminate it."
+                    )
+                else:
+                    meta["state"] = "failed"
+                    meta["error"] = (
+                        meta.get("error")
+                        or "Process is no longer alive (server may have restarted). Use codex_resume if thread_id exists."
+                    )
+                    meta["idle_sec"] = 0.0
         return meta
 
     def _format_terminal_result(
-        self, meta: dict[str, Any], final_text: str, final_text_path: Path
+        self, meta: dict[str, Any], final_text: str, source_path: Path | None
     ) -> dict[str, Any]:
         truncated = False
         inline_text = final_text
@@ -876,9 +920,9 @@ class CodexJobManager:
             "usage": tel.get("usage", {}),
             "final_text": inline_text,
         }
-        if truncated:
+        if truncated and source_path is not None:
             result["final_text_truncated"] = True
-            result["final_text_path"] = str(final_text_path)
+            result["final_text_path"] = str(source_path)
         if meta.get("error"):
             result["error"] = meta["error"]
             result["stderr_tail"] = meta.get("stderr_tail", [])
@@ -907,9 +951,12 @@ class CodexJobManager:
             finally:
                 if progress_cb is not None and progress_cb in job.progress_callbacks:
                     job.progress_callbacks.remove(progress_cb)
-            return self._format_terminal_result(
-                job.to_meta(), job.telemetry.final_text, job.final_text_path
+            source = (
+                job.final_text_path
+                if job.final_text_path.is_file()
+                else (job.last_message_path if job.last_message_path.is_file() else job.events_path)
             )
+            return self._format_terminal_result(job.to_meta(), job.telemetry.final_text, source)
 
         meta = self._load_job_meta(job_id)
         if meta is None:
@@ -919,16 +966,20 @@ class CodexJobManager:
                 f"Job '{job_id}' is still running under another server instance "
                 f"(owner_pid={meta.get('owner_pid')}). Use codex_status(job_id='{job_id}') to inspect it."
             )
+        if meta.get("state") == "orphaned":
+            raise RuntimeError(
+                f"Job '{job_id}' is orphaned (owner server exited while child pid={meta.get('pid')} is alive). "
+                f"Call codex_cancel(job_id='{job_id}') to terminate it."
+            )
         final_path = job_dir / "final.txt"
-        final_text = final_path.read_text(encoding="utf-8") if final_path.is_file() else ""
+        last_msg_path = job_dir / "last_message.txt"
+        final_text = read_text_nofollow(final_path)
+        source_path: Path | None = final_path if final_text else None
         if not final_text:
-            last_msg = job_dir / "last_message.txt"
-            if last_msg.is_file():
-                try:
-                    final_text = last_msg.read_text(encoding="utf-8").strip()
-                except OSError:
-                    pass
-        return self._format_terminal_result(meta, final_text, final_path)
+            final_text = read_text_nofollow(last_msg_path).strip()
+            if final_text:
+                source_path = last_msg_path
+        return self._format_terminal_result(meta, final_text, source_path)
 
     def status(self, job_id: str | None = None) -> dict[str, Any]:
         """Return live telemetry for one job or a compact summary list of recent jobs."""
@@ -982,7 +1033,7 @@ class CodexJobManager:
             )
         if self.state_dir.is_dir():
             for child in self.state_dir.iterdir():
-                if not child.is_dir() or child.name in seen:
+                if not child.is_dir() or child.is_symlink() or child.name in seen:
                     continue
                 try:
                     m = self._load_job_meta(child.name)
@@ -1011,13 +1062,21 @@ class CodexJobManager:
         return {"jobs": summaries[:20]}
 
     async def cancel(self, job_id: str) -> dict[str, Any]:
-        """Cancel a running job cleanly while preserving its thread_id for optional resume."""
+        """Cancel a running or orphaned job cleanly while preserving its thread_id."""
         resolve_job_dir(self.state_dir, job_id, "codex")
         job = self._jobs.get(job_id)
         if job is None:
             meta = self._load_job_meta(job_id)
             if meta is None:
                 raise ValueError(f"Unknown job_id: {job_id}")
+            if meta.get("state") == "orphaned" and meta.get("pid"):
+                await terminate_pgid(int(meta["pid"]), proc=None, grace_sec=self.cancel_grace_sec)
+                return {
+                    "job_id": job_id,
+                    "thread_id": meta.get("thread_id"),
+                    "state": "cancelled",
+                    "message": "Terminated orphaned child process group.",
+                }
             return {
                 "job_id": job_id,
                 "state": meta["state"],
