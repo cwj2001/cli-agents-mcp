@@ -90,10 +90,15 @@ elif "MODE=TEXT_BEFORE_TYPE_OVERSIZED" in prompt:
     sys.exit(0)
 elif "MODE=OVERSIZED_MCP_TOOL_AFTER_ANSWER" in prompt:
     emit({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": "REAL_CODEX_ANSWER"}}}})
-    # Oversized mcp_tool_call item.completed (> replay cap) containing bare "agent_message" in payload!
-    emit({{"type": "item.completed", "item": {{"id": "t1", "type": "mcp_tool_call", "server": "s", "tool": "t", "result": '{{"kind":"agent_message"}}' + ("M" * 12000)}}}})
+    # Oversized mcp_tool_call item.completed (> replay cap) whose nested result contains agent_message JSON!
+    emit({{"type": "item.completed", "item": {{"id": "t1", "type": "mcp_tool_call", "server": "s", "tool": "t", "result": json.dumps({{"type": "agent_message", "text": "FAKE_NESTED"}}) + ("M" * 12000)}}}})
     emit({{"type": "turn.completed", "usage": {{"input_tokens": 100, "output_tokens": 20}}}})
     sys.exit(0)
+elif "MODE=NONZERO_OVERSIZED_FINAL" in prompt:
+    emit({{"type": "item.completed", "item": {{"id": "m0", "type": "agent_message", "text": "EARLY_PROGRESS"}}}})
+    final = "NONZERO_RECOVERED:" + ("Z" * 3500)
+    emit({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": final}}}})
+    sys.exit(1)
 elif is_review:
     final = "REVIEW_OK|ARGV:" + " ".join(args) + "|PROMPT:" + prompt
 elif is_resume:
@@ -804,3 +809,125 @@ async def test_round7_codex_simplification_and_hardening(
     # 6. shutdown() gates new disk replays
     with pytest.raises(RuntimeError, match="shutting down"):
         await mgr._recover_events_async(j_mcp["job_id"])
+
+
+@pytest.mark.asyncio
+async def test_round8_codex_header_filter_ident_replay_and_nonzero_oversized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _make_fake_codex(tmp_path)
+    repo = tmp_path / "repo_r8"
+    repo.mkdir()
+    state = tmp_path / "state_r8"
+    mgr = CodexJobManager(state_dir=state, codex_bin=str(fake), cancel_grace_sec=0.3)
+
+    # 1. [R8 #5] _codex_replay_header_matches excludes all non-agent item types (before payload keys)
+    #    even when nested result contains {"type":"agent_message"}, while preserving agent_message discussing mcp_tool_call
+    for non_agent in ("command_execution", "mcp_tool_call", "file_change", "web_search", "reasoning"):
+        hdr = (
+            f'{{"type":"item.completed","item":{{"id":"x","type":"{non_agent}",'
+            f'"result":"{{\\"type\\":\\"agent_message\\"}}"}}}}'
+        ).encode()
+        assert codex_manager_mod._codex_replay_header_matches(hdr) is False
+    agent_discussing_tool = (
+        b'{"type":"item.completed","item":{"id":"m1","type":"agent_message",'
+        b'"text":"example \\"type\\":\\"mcp_tool_call\\""}}'
+    )
+    assert codex_manager_mod._codex_replay_header_matches(agent_discussing_tool) is True
+
+    # 2. [R8 #7] Codex nonzero exit STILL replays oversized recoverable final message after earlier progress!
+    monkeypatch.setattr(codex_manager_mod, "DEFAULT_STREAM_LIMIT", 2048)
+    monkeypatch.setattr(codex_manager_mod, "MAX_REPLAY_MATCH_LINE_BYTES", 8192)
+    j_nz = await mgr.start(prompt="MODE=NONZERO_OVERSIZED_FINAL", cwd=str(repo))
+    nz_res = await mgr.wait(j_nz["job_id"])
+    assert nz_res["state"] == "failed"
+    assert nz_res["final_text"].startswith("NONZERO_RECOVERED:")
+    monkeypatch.undo()
+
+    # 3. [R8 #3] Live replay verifies expected_ident=job.events_ident and refuses rotated decoy events.jsonl!
+    monkeypatch.setattr(codex_manager_mod, "DEFAULT_STREAM_LIMIT", 2048)
+    monkeypatch.setattr(codex_manager_mod, "MAX_REPLAY_MATCH_LINE_BYTES", 8192)
+    real_open_append = codex_manager_mod.open_artifact_append
+    rot_jid: list[str] = []
+
+    class _RotateDecoyOnClose:
+        def __init__(self, inner, path: Path):
+            self._inner = inner
+            self._path = path
+
+        def write(self, data: bytes) -> int:
+            return self._inner.write(data)
+
+        def flush(self) -> None:
+            self._inner.flush()
+
+        def fileno(self) -> int:
+            return self._inner.fileno()
+
+        def close(self) -> None:
+            self._inner.close()
+            self._path.rename(self._path.with_name("events.jsonl.orig"))
+            self._path.write_text(
+                json.dumps(
+                    {
+                        "type": "item.completed",
+                        "item": {"id": "m1", "type": "agent_message", "text": "DECOY_ROTATED_CODEX"},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+    orig_create = mgr._create_job_dir
+
+    def spy_create(job_id: str):
+        rot_jid.clear()
+        rot_jid.append(job_id)
+        return orig_create(job_id)
+
+    def open_append_rot(dir_fd, filename):
+        f = real_open_append(dir_fd, filename)
+        if filename == "events.jsonl" and f is not None and rot_jid:
+            return _RotateDecoyOnClose(f, state / rot_jid[0] / "events.jsonl")
+        return f
+
+    monkeypatch.setattr(mgr, "_create_job_dir", spy_create)
+    monkeypatch.setattr(codex_manager_mod, "open_artifact_append", open_append_rot)
+    j_dec = await mgr.start(prompt="MODE=OVERSIZED_FINAL_RECOVERABLE", cwd=str(repo))
+    dec_res = await mgr.wait(j_dec["job_id"])
+    assert dec_res["state"] == "failed"
+    assert "DECOY_ROTATED_CODEX" not in dec_res["final_text"]
+    assert not (state / j_dec["job_id"] / "final.txt").exists()
+    monkeypatch.undo()
+
+    # 4. [R8 #4] job.active_replays blocks cache eviction while replay worker is active
+    monkeypatch.setattr(codex_manager_mod, "MAX_CACHED_TERMINAL_JOBS", 1)
+    j_act = await mgr.start(prompt="codex active replay", cwd=str(repo))
+    await mgr.wait(j_act["job_id"])
+    act_job = mgr._jobs[j_act["job_id"]]
+    act_job.job_dir_fd = os.open(state / j_act["job_id"], os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    rep_started = threading.Event()
+    rep_release = threading.Event()
+    orig_of = codex_manager_mod._recover_text_from_codex_events_open_file
+
+    def hold_replay(fobj):
+        rep_started.set()
+        rep_release.wait(timeout=5.0)
+        return orig_of(fobj)
+
+    monkeypatch.setattr(codex_manager_mod, "_recover_text_from_codex_events_open_file", hold_replay)
+    rep_t = asyncio.create_task(mgr._recover_events_async(j_act["job_id"], job=act_job))
+    while not rep_started.is_set():
+        await asyncio.sleep(0.01)
+    assert act_job.active_replays == 1
+    for i in range(2):
+        jn = await mgr.start(prompt=f"codex evict {i}", cwd=str(repo))
+        await mgr.wait(jn["job_id"])
+    assert j_act["job_id"] in mgr._jobs
+    assert act_job.job_dir_fd is not None
+    rep_release.set()
+    await asyncio.wait_for(rep_t, timeout=5.0)
+    assert act_job.active_replays == 0
+    monkeypatch.undo()
+
+    await mgr.shutdown()

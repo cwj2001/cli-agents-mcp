@@ -701,8 +701,26 @@ def supports_proc_self_fd() -> bool:
     return Path("/proc/self/fd").is_dir()
 
 
+_PIDFD_UNAVAILABLE_ERRNOS = (errno.ENOSYS, errno.EOPNOTSUPP, errno.EPERM)
+
+
 def _has_pidfd_support() -> bool:
-    return hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal") and has_linux_proc()
+    """Probe runtime pidfd_open + pidfd_send_signal support (not just Python hasattr)."""
+    if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal") and has_linux_proc()):
+        return False
+    fd: int | None = None
+    try:
+        fd = os.pidfd_open(os.getpid(), 0)
+        signal.pidfd_send_signal(fd, 0)
+        return True
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _pidfd_matches_pid(pidfd: int, pid: int) -> bool:
@@ -946,7 +964,7 @@ def _open_verified_job_pidfds(
             try:
                 pidfd = os.pidfd_open(pid, 0)
             except OSError as exc:
-                if exc.errno in (errno.ENOSYS, errno.EOPNOTSUPP):
+                if exc.errno in _PIDFD_UNAVAILABLE_ERRNOS:
                     for _, fd in pairs:
                         try:
                             os.close(fd)
@@ -1031,18 +1049,23 @@ async def terminate_stray_job_processes(
     if not ok:
         return False
     if kill_pairs:
+        kill_pidfd_unsupported = False
         try:
             for _, pidfd in kill_pairs:
                 try:
                     signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    if exc.errno in _PIDFD_UNAVAILABLE_ERRNOS:
+                        kill_pidfd_unsupported = True
+                        break
         finally:
             for _, pidfd in kill_pairs:
                 try:
                     os.close(pidfd)
                 except OSError:
                     pass
+        if kill_pidfd_unsupported:
+            return False
         kill_deadline = time.monotonic() + 1.0
         while time.monotonic() < kill_deadline:
             check_pairs, ok = _open_verified_job_pidfds(job_id, state_id=state_id)
@@ -1107,7 +1130,7 @@ def _open_verified_group_pidfds(
             try:
                 pidfd = os.pidfd_open(pid, 0)
             except OSError as exc:
-                if exc.errno in (errno.ENOSYS, errno.EOPNOTSUPP):
+                if exc.errno in _PIDFD_UNAVAILABLE_ERRNOS:
                     for _, fd in pairs:
                         try:
                             os.close(fd)
@@ -1212,23 +1235,17 @@ def force_kill_pgid_sync(
     job_id: str | None = None,
     state_id: str | None = None,
 ) -> None:
-    """Best-effort synchronous SIGKILL for cancellation-safe emergency cleanup."""
-    if proc is not None or job_id is not None:
-        _signal_live_proc_and_group(
-            pgid,
-            signal.SIGKILL,
-            proc=proc,
-            leader_start_time=leader_start_time,
-            job_id=job_id,
-            state_id=state_id,
-        )
+    """Best-effort synchronous SIGKILL using the same verified-identity discipline as terminate_pgid."""
+    if proc is None and job_id is None and leader_start_time is None:
         return
-    if pgid <= 0:
-        return
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except OSError:
-        pass
+    _signal_live_proc_and_group(
+        pgid,
+        signal.SIGKILL,
+        proc=proc,
+        leader_start_time=leader_start_time,
+        job_id=job_id,
+        state_id=state_id,
+    )
 
 
 async def terminate_verified_orphan_group(
@@ -1276,7 +1293,7 @@ async def terminate_verified_orphan_group(
             try:
                 signal.pidfd_send_signal(pidfd, signal.SIGTERM)
             except OSError as exc:
-                if exc.errno in (errno.ENOSYS, errno.EOPNOTSUPP):
+                if exc.errno in _PIDFD_UNAVAILABLE_ERRNOS:
                     pidfd_send_unsupported = True
                     break
     finally:
@@ -1312,18 +1329,28 @@ async def terminate_verified_orphan_group(
         return ("pidfd_unavailable", remaining) if remaining else ("terminated", [])
 
     if kill_pairs:
+        kill_pidfd_unsupported = False
         try:
             for _, pidfd in kill_pairs:
                 try:
                     signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    if exc.errno in _PIDFD_UNAVAILABLE_ERRNOS:
+                        kill_pidfd_unsupported = True
+                        break
         finally:
             for _, pidfd in kill_pairs:
                 try:
                     os.close(pidfd)
                 except OSError:
                     pass
+        if kill_pidfd_unsupported:
+            remaining = (
+                find_verified_group_pids(pgid, leader_start_time, job_id=job_id, state_id=state_id)
+                or find_live_group_pids(pgid, leader_start_time)
+                or ([pgid] if is_pgid_alive(pgid) else [])
+            )
+            return ("pidfd_unavailable", remaining) if remaining else ("terminated", [])
 
         kill_deadline = time.monotonic() + 2.0
         while time.monotonic() < kill_deadline:
@@ -1450,6 +1477,92 @@ async def iter_stream_lines(
         yield bytes(buf)
 
 
+def _open_verified_single_pidfd(
+    pid: int,
+    *,
+    leader_start_time: int | None = None,
+    job_id: str | None = None,
+    state_id: str | None = None,
+) -> tuple[int | None, bool]:
+    """Open a pidfd for a single PID only after verifying /proc stat, env provenance, and fdinfo."""
+    if pid <= 0 or not has_linux_proc() or (leader_start_time is None and job_id is None):
+        return None, True
+    info1 = _read_linux_proc_stat(pid)
+    if info1 is None or info1[0] in ("Z", "X"):
+        return None, True
+    if leader_start_time is not None and info1[2] != leader_start_time:
+        return None, True
+    if job_id is not None and not _proc_has_job_marker(pid, job_id, state_id=state_id):
+        return None, True
+    try:
+        pidfd = os.pidfd_open(pid, 0)
+    except OSError as exc:
+        if exc.errno in _PIDFD_UNAVAILABLE_ERRNOS:
+            return None, False
+        return None, True
+    verified = False
+    try:
+        info2 = _read_linux_proc_stat(pid)
+        if (
+            info2 is not None
+            and info2[0] not in ("Z", "X")
+            and info2[2] == info1[2]
+            and (leader_start_time is None or info2[2] == leader_start_time)
+            and (job_id is None or _proc_has_job_marker(pid, job_id, state_id=state_id))
+            and _pidfd_matches_pid(pidfd, pid)
+        ):
+            verified = True
+    finally:
+        if not verified:
+            try:
+                os.close(pidfd)
+            except OSError:
+                pass
+    return (pidfd if verified else None), True
+
+
+def _signal_verified_owned_fallback(
+    pgid: int,
+    sig: int,
+    *,
+    proc: asyncio.subprocess.Process,
+    leader_start_time: int | None = None,
+    job_id: str | None = None,
+    state_id: str | None = None,
+) -> None:
+    """Fallback for an owned live child when pidfd syscalls are unavailable (ENOSYS/EPERM/non-Linux)."""
+    if proc.returncode is not None:
+        return
+    if has_linux_proc():
+        pids: list[int] = []
+        if job_id is not None and leader_start_time is not None:
+            pids = find_verified_group_pids(pgid, leader_start_time, job_id=job_id, state_id=state_id)
+        elif job_id is not None:
+            pids = find_verified_job_pids(job_id, state_id=state_id)
+        if proc.pid not in pids and (leader_start_time is not None or job_id is not None):
+            info = _read_linux_proc_stat(proc.pid)
+            if (
+                info is not None
+                and info[0] not in ("Z", "X")
+                and (leader_start_time is None or info[2] == leader_start_time)
+                and (job_id is None or _proc_has_job_marker(proc.pid, job_id, state_id=state_id))
+            ):
+                pids.append(proc.pid)
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        return
+    try:
+        if sig == signal.SIGKILL:
+            proc.kill()
+        else:
+            proc.terminate()
+    except OSError:
+        pass
+
+
 def _signal_live_proc_and_group(
     pgid: int,
     sig: int,
@@ -1459,74 +1572,75 @@ def _signal_live_proc_and_group(
     job_id: str | None = None,
     state_id: str | None = None,
 ) -> None:
-    """Deliver sig strictly via pidfd_send_signal (or killpg ONLY while proc is live & unreaped)."""
-    if _has_pidfd_support() and (job_id is not None or (proc is not None and proc.returncode is None)):
+    """Deliver sig via verified pidfd_send_signal, with verified owned-child fallback if pidfd is unavailable."""
+    pidfd_unavailable = False
+    if _has_pidfd_support() and (job_id is not None or leader_start_time is not None):
         signalled_pids: set[int] = set()
         if job_id is not None and leader_start_time is not None:
             pairs, ok = _open_verified_group_pidfds(
                 pgid, leader_start_time, job_id=job_id, state_id=state_id
             )
-            if ok:
-                try:
-                    for pid, pfd in pairs:
-                        signalled_pids.add(pid)
-                        try:
-                            signal.pidfd_send_signal(pfd, sig)
-                        except OSError:
-                            pass
-                finally:
-                    for _, pfd in pairs:
-                        try:
-                            os.close(pfd)
-                        except OSError:
-                            pass
         elif job_id is not None:
             pairs, ok = _open_verified_job_pidfds(job_id, state_id=state_id)
-            if ok:
-                try:
-                    for pid, pfd in pairs:
-                        signalled_pids.add(pid)
-                        try:
-                            signal.pidfd_send_signal(pfd, sig)
-                        except OSError:
-                            pass
-                finally:
-                    for _, pfd in pairs:
-                        try:
-                            os.close(pfd)
-                        except OSError:
-                            pass
-        if proc is not None and proc.returncode is None and proc.pid not in signalled_pids:
-            lfd: int | None = None
+        else:
+            pairs, ok = [], True
+        if not ok:
+            pidfd_unavailable = True
+        else:
             try:
-                lfd = os.pidfd_open(proc.pid, 0)
-                if proc.returncode is None:
-                    signal.pidfd_send_signal(lfd, sig)
-            except OSError:
-                pass
+                for pid, pfd in pairs:
+                    try:
+                        signal.pidfd_send_signal(pfd, sig)
+                        signalled_pids.add(pid)
+                    except OSError as exc:
+                        if exc.errno in _PIDFD_UNAVAILABLE_ERRNOS:
+                            pidfd_unavailable = True
+                            break
             finally:
-                if lfd is not None:
+                for _, pfd in pairs:
+                    try:
+                        os.close(pfd)
+                    except OSError:
+                        pass
+        if (
+            not pidfd_unavailable
+            and proc is not None
+            and proc.returncode is None
+            and proc.pid not in signalled_pids
+        ):
+            lfd, lfd_ok = _open_verified_single_pidfd(
+                proc.pid,
+                leader_start_time=leader_start_time,
+                job_id=job_id,
+                state_id=state_id,
+            )
+            if not lfd_ok:
+                pidfd_unavailable = True
+            elif lfd is not None:
+                try:
+                    signal.pidfd_send_signal(lfd, sig)
+                except OSError as exc:
+                    if exc.errno in _PIDFD_UNAVAILABLE_ERRNOS:
+                        pidfd_unavailable = True
+                finally:
                     try:
                         os.close(lfd)
                     except OSError:
                         pass
-        return
+        if not pidfd_unavailable:
+            return
+    else:
+        pidfd_unavailable = True
 
-    # Fallback ONLY when proc is still live & unreaped (its PGID cannot be reused while unreaped)
-    if proc is not None and proc.returncode is None:
-        if pgid > 0:
-            try:
-                os.killpg(pgid, sig)
-                return
-            except OSError:
-                pass
-        try:
-            if sig == signal.SIGKILL:
-                proc.kill()
-            else:
-                proc.terminate()
-        except OSError:
-            pass
+    if pidfd_unavailable and proc is not None and proc.returncode is None:
+        _signal_verified_owned_fallback(
+            pgid,
+            sig,
+            proc=proc,
+            leader_start_time=leader_start_time,
+            job_id=job_id,
+            state_id=state_id,
+        )
 
 
 async def terminate_pgid(

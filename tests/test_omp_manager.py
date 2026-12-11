@@ -218,6 +218,14 @@ elif "MODE=ASSISTANT_MSG_WITH_NESTED_USER_ROLE" in prompt:
     }})
     emit({{"type": "turn_end"}})
     sys.exit(0)
+elif "MODE=CONTENT_BEFORE_ROLE_OVERSIZED" in prompt:
+    # Oversized assistant message_end (> live limit, <= replay cap) where "content" precedes "role":"assistant"!
+    payload = "CONTENT_FIRST_OMP_" + ("K" * 3500)
+    line = '{{"type":"message_end","message":{{"content":[{{"type":"text","text":"' + payload + '"}}],"role":"assistant"}}}}\\n'
+    sys.stdout.write(line)
+    sys.stdout.flush()
+    emit({{"type": "turn_end"}})
+    sys.exit(0)
 elif "MODE=COST_LIMIT" in prompt:
     sys.exit(3)
 elif "MODE=FAIL" in prompt:
@@ -1951,3 +1959,184 @@ async def test_round7_omp_fixes(
     assert len(mgr_m._model_tasks) == 0
     with pytest.raises(asyncio.CancelledError):
         await m_call
+
+
+@pytest.mark.asyncio
+async def test_round8_pidfd_fallback_ident_replay_eviction_and_role_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _make_fake_omp(tmp_path)
+    state = tmp_path / "r8_omp_state"
+    mgr = OmpJobManager(
+        state_dir=state,
+        omp_bin=str(fake),
+        watchdog_interval_sec=0.1,
+        cancel_grace_sec=0.25,
+        reader_eof_grace_sec=0.2,
+    )
+
+    # 1. [R8 #1 & #8] Unverified proc.pid (reused PID mismatch) and identity-less force_kill_pgid_sync send ZERO signals
+    dummy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+    try:
+        class _StaleProc:
+            pid = dummy.pid
+            returncode = None
+
+            async def wait(self) -> int:
+                await asyncio.sleep(10)
+                return 0
+
+        omp_manager_mod.force_kill_pgid_sync(dummy.pid)  # No proc/job_id/leader_start_time -> no-op
+        assert dummy.poll() is None
+        omp_manager_mod.force_kill_pgid_sync(
+            dummy.pid,
+            proc=_StaleProc(),  # type: ignore[arg-type]
+            leader_start_time=1,
+            job_id="omp-nonexistent1234",
+            state_id=mgr._state_id,
+        )
+        assert dummy.poll() is None
+        await omp_manager_mod.terminate_pgid(
+            dummy.pid,
+            proc=_StaleProc(),  # type: ignore[arg-type]
+            leader_start_time=1,  # Wrong start time
+            job_id="omp-nonexistent1234",
+            state_id=mgr._state_id,
+            grace_sec=0.05,
+        )
+        assert dummy.poll() is None  # Unverified process was NEVER signalled!
+    finally:
+        dummy.kill()
+        dummy.wait()
+
+    # 2. [R8 #2] Owned child cancel() does NOT hang when pidfd_open or pidfd_send_signal raises ENOSYS/EPERM
+    for err_no in (errno.ENOSYS, errno.EPERM):
+        def fail_pidfd(*args, _err=err_no, **kwargs):
+            raise OSError(_err, "pidfd blocked")
+
+        j_sec = await mgr.start(prompt="MODE=IGNORE_SIGTERM", cwd=str(tmp_path), idle_timeout_sec=60)
+        await asyncio.sleep(0.05)
+        monkeypatch.setattr(os, "pidfd_open", fail_pidfd)
+        c_sec = await asyncio.wait_for(mgr.cancel(j_sec["job_id"]), timeout=3.0)
+        assert c_sec["state"] == "cancelled"
+        assert not has_live_group_members(j_sec["pid"])
+        monkeypatch.undo()
+
+        j_sec2 = await mgr.start(prompt="MODE=IGNORE_SIGTERM", cwd=str(tmp_path), idle_timeout_sec=60)
+        await asyncio.sleep(0.05)
+        monkeypatch.setattr(signal, "pidfd_send_signal", fail_pidfd)
+        c_sec2 = await asyncio.wait_for(mgr.cancel(j_sec2["job_id"]), timeout=3.0)
+        assert c_sec2["state"] == "cancelled"
+        assert not has_live_group_members(j_sec2["pid"])
+        monkeypatch.undo()
+
+    # 3. [R8 #6] OMP message_end role filter supports "content" preceding "role":"assistant"
+    #    while still rejecting toolResult whose content mentions "role":"assistant"
+    content_first_hdr = (
+        b'{"type":"message_end","message":{"content":[{"type":"text","text":"short"}],"role":"assistant"}}'
+    )
+    assert omp_manager_mod._omp_replay_header_matches(content_first_hdr) is True
+    assert omp_manager_mod._classify_omp_oversized_prefix(content_first_hdr) == "message_end"
+    tool_with_assist_str = (
+        b'{"type":"message_end","message":{"role":"toolResult","content":[{"type":"text","text":"\\"role\\":\\"assistant\\""}]}}'
+    )
+    assert omp_manager_mod._omp_replay_header_matches(tool_with_assist_str) is False
+    assert omp_manager_mod._classify_omp_oversized_prefix(tool_with_assist_str) is None
+
+    monkeypatch.setattr(omp_manager_mod, "DEFAULT_STREAM_LIMIT", 2048)
+    monkeypatch.setattr(omp_manager_mod, "MAX_REPLAY_MATCH_LINE_BYTES", 8192)
+    j_cf = await mgr.start(prompt="MODE=CONTENT_BEFORE_ROLE_OVERSIZED", cwd=str(tmp_path))
+    cf_res = await mgr.wait(j_cf["job_id"])
+    assert cf_res["state"] == "done"
+    assert cf_res["final_text"].startswith("CONTENT_FIRST_OMP_")
+    monkeypatch.undo()
+
+    # 4. [R8 #3] Live replay verifies expected_ident=job.events_ident and rejects rotated decoy events.jsonl
+    monkeypatch.setattr(omp_manager_mod, "DEFAULT_STREAM_LIMIT", 2048)
+    monkeypatch.setattr(omp_manager_mod, "MAX_REPLAY_MATCH_LINE_BYTES", 8192)
+    real_open_append = omp_manager_mod.open_artifact_append
+    rot_jid: list[str] = []
+
+    class _RotateDecoyOnClose:
+        def __init__(self, inner, path: Path):
+            self._inner = inner
+            self._path = path
+
+        def write(self, data: bytes) -> int:
+            return self._inner.write(data)
+
+        def flush(self) -> None:
+            self._inner.flush()
+
+        def fileno(self) -> int:
+            return self._inner.fileno()
+
+        def close(self) -> None:
+            self._inner.close()
+            self._path.rename(self._path.with_name("events.jsonl.orig"))
+            self._path.write_text(
+                json.dumps(
+                    {
+                        "type": "message_end",
+                        "message": {"role": "assistant", "content": [{"type": "text", "text": "DECOY_ROTATED_OMP"}]},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+    orig_create = mgr._create_job_dirs
+
+    def spy_create(job_id: str, *, create_session: bool):
+        rot_jid.clear()
+        rot_jid.append(job_id)
+        return orig_create(job_id, create_session=create_session)
+
+    def open_append_rot(dir_fd, filename):
+        f = real_open_append(dir_fd, filename)
+        if filename == "events.jsonl" and f is not None and rot_jid:
+            return _RotateDecoyOnClose(f, state / rot_jid[0] / "events.jsonl")
+        return f
+
+    monkeypatch.setattr(mgr, "_create_job_dirs", spy_create)
+    monkeypatch.setattr(omp_manager_mod, "open_artifact_append", open_append_rot)
+    j_decoy = await mgr.start(prompt="MODE=OVERSIZED_FINAL_RECOVERABLE", cwd=str(tmp_path))
+    decoy_res = await mgr.wait(j_decoy["job_id"])
+    assert decoy_res["state"] == "failed"
+    assert "DECOY_ROTATED_OMP" not in decoy_res["final_text"]
+    assert not (state / j_decoy["job_id"] / "final.txt").exists()
+    monkeypatch.undo()
+
+    # 5. [R8 #4] job.active_replays blocks cache eviction and job_dir_fd closure while replay worker is active
+    monkeypatch.setattr(omp_manager_mod, "MAX_CACHED_TERMINAL_JOBS", 1)
+    j_act = await mgr.start(prompt="active replay pin", cwd=str(tmp_path))
+    await mgr.wait(j_act["job_id"])
+    act_job = mgr._jobs[j_act["job_id"]]
+    # Re-open a pinned dir_fd on act_job to simulate an in-flight replay using job.job_dir_fd
+    act_job.job_dir_fd = os.open(state / j_act["job_id"], os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    rep_started = threading.Event()
+    rep_release = threading.Event()
+    orig_of = omp_manager_mod._recover_text_from_omp_events_open_file
+
+    def hold_replay(fobj):
+        rep_started.set()
+        rep_release.wait(timeout=5.0)
+        return orig_of(fobj)
+
+    monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", hold_replay)
+    rep_t = asyncio.create_task(mgr._recover_events_async(j_act["job_id"], job=act_job))
+    while not rep_started.is_set():
+        await asyncio.sleep(0.01)
+    assert act_job.active_replays == 1
+    # Complete two more jobs to trigger eviction; act_job MUST stay cached with open job_dir_fd!
+    for i in range(2):
+        jn = await mgr.start(prompt=f"evict trigger {i}", cwd=str(tmp_path))
+        await mgr.wait(jn["job_id"])
+    assert j_act["job_id"] in mgr._jobs
+    assert act_job.job_dir_fd is not None
+    rep_release.set()
+    await asyncio.wait_for(rep_t, timeout=5.0)
+    assert act_job.active_replays == 0
+    monkeypatch.undo()
+
+    await mgr.shutdown()

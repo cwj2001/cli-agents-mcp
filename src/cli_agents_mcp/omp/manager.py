@@ -70,11 +70,18 @@ VALID_THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "ma
 READ_ONLY_TOOLS = "read,grep,glob"
 DEFAULT_RESTORE_PROMPT = "Continue from where the previous turn was interrupted."
 OMP_TEXT_NEEDLES = (b'"agent_end"', b'"message_end"')
+OMP_ASSISTANT_ROLE_NEEDLES = (b'"role":"assistant"', b'"role": "assistant"')
+OMP_NON_ASSISTANT_ROLE_NEEDLES = (
+    b'"role":"toolResult"',
+    b'"role": "toolResult"',
+    b'"role":"user"',
+    b'"role": "user"',
+)
 ACTIVE_OR_ORPHAN_STATES = ("running", "orphaned", "orphaned_unverified")
 
 
 def _omp_message_end_role(header: bytes) -> str | None:
-    """Extract top-level message role appearing before nested content/arguments payloads."""
+    """Classify top-level OMP message_end role whether role precedes or follows content/arguments."""
     cut = len(header)
     for stop in (b'"content"', b'"arguments"'):
         idx = header.find(stop)
@@ -84,7 +91,7 @@ def _omp_message_end_role(header: bytes) -> str | None:
     best_pos = len(scope)
     best_role: str | None = None
     for role, needles in (
-        ("assistant", (b'"role":"assistant"', b'"role": "assistant"')),
+        ("assistant", OMP_ASSISTANT_ROLE_NEEDLES),
         ("toolResult", (b'"role":"toolResult"', b'"role": "toolResult"')),
         ("user", (b'"role":"user"', b'"role": "user"')),
     ):
@@ -93,7 +100,13 @@ def _omp_message_end_role(header: bytes) -> str | None:
             if pos != -1 and pos < best_pos:
                 best_pos = pos
                 best_role = role
-    return best_role
+    if best_role is not None:
+        return best_role
+    if any(n in header for n in OMP_ASSISTANT_ROLE_NEEDLES):
+        return "assistant"
+    if any(n in header for n in OMP_NON_ASSISTANT_ROLE_NEEDLES):
+        return "non_assistant"
+    return None
 
 
 def _classify_omp_oversized_prefix(prefix: bytes) -> str | None:
@@ -111,7 +124,7 @@ def _omp_replay_header_matches(header: bytes) -> bool:
     if b'"agent_end"' in header:
         return True
     if b'"message_end"' in header:
-        return _omp_message_end_role(header) not in ("toolResult", "user")
+        return _omp_message_end_role(header) not in ("toolResult", "user", "non_assistant")
     return False
 
 
@@ -162,6 +175,7 @@ def _recover_text_from_omp_events_worker(
     job_id: str,
     cancelled: list[bool],
     pinned_dir_fd: int | None = None,
+    expected_ident: tuple[int, int] | None = None,
 ) -> tuple[str, bool, bool]:
     """Open events.jsonl only once executing in the worker thread (zero FDs held while queued)."""
     if cancelled[0]:
@@ -173,6 +187,18 @@ def _recover_text_from_omp_events_worker(
             ev_fd = open_regular_read_fd(dir_fd, "events.jsonl") if dir_fd is not None else None
     if ev_fd is None:
         return "", False, False
+    if expected_ident is not None:
+        try:
+            st = os.fstat(ev_fd)
+            if (st.st_dev, st.st_ino) != expected_ident:
+                os.close(ev_fd)
+                return "", False, False
+        except OSError:
+            try:
+                os.close(ev_fd)
+            except OSError:
+                pass
+            return "", False, False
     try:
         fobj = os.fdopen(ev_fd, "rb")
     except BaseException:
@@ -236,6 +262,7 @@ class OmpJob:
     final_text_ident: tuple[int, int] | None = None
     events_ident: tuple[int, int] | None = None
     spool_complete: bool = True
+    active_replays: int = 0
     job_dir_fd: int | None = field(default=None, repr=False)
     telemetry: OmpTelemetry = field(default_factory=OmpTelemetry)
     stderr_tail: deque[str] = field(default_factory=lambda: deque(maxlen=STDERR_TAIL_LIMIT))
@@ -389,18 +416,35 @@ class OmpJobManager:
         self,
         job_id: str,
         *,
+        job: OmpJob | None = None,
         pinned_dir_fd: int | None = None,
+        expected_ident: tuple[int, int] | None = None,
         allow_during_shutdown: bool = False,
     ) -> tuple[str, bool, bool]:
         if self._shutting_down and not allow_during_shutdown:
             raise RuntimeError("OmpJobManager is shutting down; refusing new replay.")
+        tracked_job = job
+        if tracked_job is None and pinned_dir_fd is not None:
+            cand = self._jobs.get(job_id)
+            if cand is not None and cand.job_dir_fd == pinned_dir_fd:
+                tracked_job = cand
+        elif tracked_job is not None and pinned_dir_fd is None:
+            pinned_dir_fd = tracked_job.job_dir_fd
         loop = asyncio.get_running_loop()
         cancelled = [False]
         started = [False]
+        done_marked = [False]
         thread_done: asyncio.Future[None] = loop.create_future()
         self._active_replay_threads.add(thread_done)
+        if tracked_job is not None:
+            tracked_job.active_replays += 1
 
         def _mark_thread_done() -> None:
+            if done_marked[0]:
+                return
+            done_marked[0] = True
+            if tracked_job is not None:
+                tracked_job.active_replays = max(0, tracked_job.active_replays - 1)
             if not thread_done.done():
                 thread_done.set_result(None)
             self._active_replay_threads.discard(thread_done)
@@ -413,11 +457,16 @@ class OmpJobManager:
                     job_id,
                     cancelled,
                     pinned_dir_fd,
+                    expected_ident,
                 )
             finally:
                 try:
                     loop.call_soon_threadsafe(_mark_thread_done)
                 except RuntimeError:
+                    if not done_marked[0]:
+                        done_marked[0] = True
+                        if tracked_job is not None:
+                            tracked_job.active_replays = max(0, tracked_job.active_replays - 1)
                     self._active_replay_threads.discard(thread_done)
 
         task: asyncio.Task[tuple[str, bool, bool]] = asyncio.create_task(
@@ -466,6 +515,7 @@ class OmpJobManager:
         if (
             job.persisted_terminal
             and job.terminated
+            and job.active_replays == 0
             and (not job.telemetry.final_text or job.final_text_saved)
             and not self._active_replay_threads
         ):
@@ -602,6 +652,7 @@ class OmpJobManager:
             for j in self._jobs.values()
             if j.persisted_terminal
             and j.terminated
+            and j.active_replays == 0
             and (not j.telemetry.final_text or j.final_text_saved)
             and j.state in TERMINAL_STATES
             and j.done_event.is_set()
@@ -1247,7 +1298,8 @@ class OmpJobManager:
                     j.persisted_terminal = True
                 except OSError:
                     pass
-                j.close_dir_fd()
+                if j.active_replays == 0:
+                    j.close_dir_fd()
                 self._reservations.release(j.session_id)
                 j.done_event.set()
 
@@ -1585,9 +1637,15 @@ class OmpJobManager:
                     and job.spool_complete
                 )
                 if exit_code == 0 and need_replay:
-                    recovered, skipped_msg, skipped_agent_end = await self._recover_events_async(
-                        job.job_id, pinned_dir_fd=job.job_dir_fd, allow_during_shutdown=True
-                    )
+                    if job.events_ident is not None:
+                        recovered, skipped_msg, skipped_agent_end = await self._recover_events_async(
+                            job.job_id,
+                            job=job,
+                            expected_ident=job.events_ident,
+                            allow_during_shutdown=True,
+                        )
+                    else:
+                        recovered, skipped_msg, skipped_agent_end = "", False, False
                     if oversized_msg_after_final_text and (skipped_msg or not recovered):
                         unrecovered_oversized = True
                         job.telemetry.final_text = ""
@@ -1705,6 +1763,7 @@ class OmpJobManager:
             if (
                 job.persisted_terminal
                 and job.terminated
+                and job.active_replays == 0
                 and (not job.telemetry.final_text or job.final_text_saved)
                 and not self._active_replay_threads
             ):
@@ -2171,7 +2230,11 @@ class OmpJobManager:
                 try:
                     job.persist(force=True)
                     job.persisted_terminal = True
-                    if (not job.telemetry.final_text or job.final_text_saved) and not self._active_replay_threads:
+                    if (
+                        job.active_replays == 0
+                        and (not job.telemetry.final_text or job.final_text_saved)
+                        and not self._active_replay_threads
+                    ):
                         job.close_dir_fd()
                 except OSError:
                     job.persisted_terminal = False

@@ -75,11 +75,38 @@ CODEX_AGENT_MESSAGE_NEEDLES = (
     b'"type":"agent_message"',
     b'"type": "agent_message"',
 )
-CODEX_EXCLUDE_HEADER_NEEDLES = (
+CODEX_NON_AGENT_ITEM_NEEDLES = (
     b'"type":"command_execution"',
     b'"type": "command_execution"',
+    b'"type":"mcp_tool_call"',
+    b'"type": "mcp_tool_call"',
+    b'"type":"file_change"',
+    b'"type": "file_change"',
+    b'"type":"web_search"',
+    b'"type": "web_search"',
+    b'"type":"reasoning"',
+    b'"type": "reasoning"',
+)
+CODEX_PAYLOAD_STOP_KEYS = (
+    b'"result"',
+    b'"arguments"',
+    b'"aggregated_output"',
+    b'"text"',
 )
 ACTIVE_OR_ORPHAN_STATES = ("running", "orphaned", "orphaned_unverified")
+
+
+def _codex_replay_header_matches(header: bytes) -> bool:
+    """Match item.completed records while excluding non-agent item types before payload keys."""
+    if not any(n in header for n in CODEX_TEXT_NEEDLES):
+        return False
+    cut = len(header)
+    for stop in CODEX_PAYLOAD_STOP_KEYS:
+        idx = header.find(stop)
+        if idx != -1 and idx < cut:
+            cut = idx
+    scope = header[:cut]
+    return not any(ex in scope for ex in CODEX_NON_AGENT_ITEM_NEEDLES)
 
 
 def _recover_thread_id_from_events_fd(dir_fd: int) -> str | None:
@@ -122,7 +149,7 @@ def _recover_text_from_codex_events_open_file(fobj: IO[bytes]) -> tuple[str, boo
         fobj,
         CODEX_TEXT_NEEDLES,
         max_line_bytes=MAX_REPLAY_MATCH_LINE_BYTES,
-        exclude_header_needles=CODEX_EXCLUDE_HEADER_NEEDLES,
+        header_filter=_codex_replay_header_matches,
         oversized_match_needles=CODEX_AGENT_MESSAGE_NEEDLES,
         on_oversized_match=on_oversized_match,
     ):
@@ -141,6 +168,7 @@ def _recover_text_from_codex_events_worker(
     job_id: str,
     cancelled: list[bool],
     pinned_dir_fd: int | None = None,
+    expected_ident: tuple[int, int] | None = None,
 ) -> tuple[str, bool]:
     """Open events.jsonl only once executing in the worker thread (zero FDs held while queued)."""
     if cancelled[0]:
@@ -152,6 +180,18 @@ def _recover_text_from_codex_events_worker(
             ev_fd = open_regular_read_fd(dir_fd, "events.jsonl") if dir_fd is not None else None
     if ev_fd is None:
         return "", False
+    if expected_ident is not None:
+        try:
+            st = os.fstat(ev_fd)
+            if (st.st_dev, st.st_ino) != expected_ident:
+                os.close(ev_fd)
+                return "", False
+        except OSError:
+            try:
+                os.close(ev_fd)
+            except OSError:
+                pass
+            return "", False
     try:
         fobj = os.fdopen(ev_fd, "rb")
     except BaseException:
@@ -210,6 +250,7 @@ class CodexJob:
     final_text_ident: tuple[int, int] | None = None
     events_ident: tuple[int, int] | None = None
     spool_complete: bool = True
+    active_replays: int = 0
     job_dir_fd: int | None = field(default=None, repr=False)
     telemetry: CodexTelemetry = field(default_factory=CodexTelemetry)
     stderr_tail: deque[str] = field(default_factory=lambda: deque(maxlen=STDERR_TAIL_LIMIT))
@@ -363,18 +404,35 @@ class CodexJobManager:
         self,
         job_id: str,
         *,
+        job: CodexJob | None = None,
         pinned_dir_fd: int | None = None,
+        expected_ident: tuple[int, int] | None = None,
         allow_during_shutdown: bool = False,
     ) -> tuple[str, bool]:
         if self._shutting_down and not allow_during_shutdown:
             raise RuntimeError("CodexJobManager is shutting down; refusing new replay.")
+        tracked_job = job
+        if tracked_job is None and pinned_dir_fd is not None:
+            cand = self._jobs.get(job_id)
+            if cand is not None and cand.job_dir_fd == pinned_dir_fd:
+                tracked_job = cand
+        elif tracked_job is not None and pinned_dir_fd is None:
+            pinned_dir_fd = tracked_job.job_dir_fd
         loop = asyncio.get_running_loop()
         cancelled = [False]
         started = [False]
+        done_marked = [False]
         thread_done: asyncio.Future[None] = loop.create_future()
         self._active_replay_threads.add(thread_done)
+        if tracked_job is not None:
+            tracked_job.active_replays += 1
 
         def _mark_thread_done() -> None:
+            if done_marked[0]:
+                return
+            done_marked[0] = True
+            if tracked_job is not None:
+                tracked_job.active_replays = max(0, tracked_job.active_replays - 1)
             if not thread_done.done():
                 thread_done.set_result(None)
             self._active_replay_threads.discard(thread_done)
@@ -387,11 +445,16 @@ class CodexJobManager:
                     job_id,
                     cancelled,
                     pinned_dir_fd,
+                    expected_ident,
                 )
             finally:
                 try:
                     loop.call_soon_threadsafe(_mark_thread_done)
                 except RuntimeError:
+                    if not done_marked[0]:
+                        done_marked[0] = True
+                        if tracked_job is not None:
+                            tracked_job.active_replays = max(0, tracked_job.active_replays - 1)
                     self._active_replay_threads.discard(thread_done)
 
         task: asyncio.Task[tuple[str, bool]] = asyncio.create_task(
@@ -440,6 +503,7 @@ class CodexJobManager:
         if (
             job.persisted_terminal
             and job.terminated
+            and job.active_replays == 0
             and (not job.telemetry.final_text or job.final_text_saved)
             and not self._active_replay_threads
         ):
@@ -529,6 +593,7 @@ class CodexJobManager:
             for j in self._jobs.values()
             if j.persisted_terminal
             and j.terminated
+            and j.active_replays == 0
             and (not j.telemetry.final_text or j.final_text_saved)
             and j.state in TERMINAL_STATES
             and j.done_event.is_set()
@@ -1018,7 +1083,8 @@ class CodexJobManager:
                     j.persisted_terminal = True
                 except OSError:
                     pass
-                j.close_dir_fd()
+                if j.active_replays == 0:
+                    j.close_dir_fd()
                 if j.thread_id:
                     self._reservations.release(j.thread_id)
                 j.done_event.set()
@@ -1137,9 +1203,7 @@ class CodexJobManager:
 
         def mark_oversized(prefix: bytes) -> None:
             nonlocal oversized_after_final_text
-            if any(needle in prefix for needle in CODEX_TEXT_NEEDLES) and not any(
-                ex in prefix for ex in CODEX_EXCLUDE_HEADER_NEEDLES
-            ):
+            if _codex_replay_header_matches(prefix):
                 oversized_after_final_text = True
 
         def mark_spool_error(_exc: OSError) -> None:
@@ -1352,20 +1416,22 @@ class CodexJobManager:
                 job.telemetry.final_text = ""
             else:
                 need_replay = (not streamed) or (oversized_after_final_text and job.spool_complete)
-                if exit_code == 0 and need_replay:
-                    recovered, skipped_oversized = await self._recover_events_async(
-                        job.job_id, pinned_dir_fd=job.job_dir_fd, allow_during_shutdown=True
-                    )
-                    if oversized_after_final_text and (skipped_oversized or not recovered):
+                if need_replay:
+                    if job.events_ident is not None:
+                        recovered, skipped_oversized = await self._recover_events_async(
+                            job.job_id,
+                            job=job,
+                            expected_ident=job.events_ident,
+                            allow_during_shutdown=True,
+                        )
+                    else:
+                        recovered, skipped_oversized = "", False
+                    if exit_code == 0 and oversized_after_final_text and (
+                        skipped_oversized or not recovered
+                    ):
                         unrecovered_oversized = True
                         job.telemetry.final_text = ""
                     elif recovered:
-                        job.telemetry.final_text = recovered
-                elif exit_code != 0 and not streamed and job.spool_complete:
-                    recovered, _ = await self._recover_events_async(
-                        job.job_id, pinned_dir_fd=job.job_dir_fd, allow_during_shutdown=True
-                    )
-                    if recovered:
                         job.telemetry.final_text = recovered
 
             if job.telemetry.final_text and not unrecovered_oversized:
@@ -1474,6 +1540,7 @@ class CodexJobManager:
             if (
                 job.persisted_terminal
                 and job.terminated
+                and job.active_replays == 0
                 and (not job.telemetry.final_text or job.final_text_saved)
                 and not self._active_replay_threads
             ):
@@ -1950,7 +2017,11 @@ class CodexJobManager:
                 try:
                     job.persist(force=True)
                     job.persisted_terminal = True
-                    if (not job.telemetry.final_text or job.final_text_saved) and not self._active_replay_threads:
+                    if (
+                        job.active_replays == 0
+                        and (not job.telemetry.final_text or job.final_text_saved)
+                        and not self._active_replay_threads
+                    ):
                         job.close_dir_fd()
                 except OSError:
                     job.persisted_terminal = False
