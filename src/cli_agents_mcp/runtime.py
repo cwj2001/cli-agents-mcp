@@ -108,7 +108,7 @@ def _parse_nonneg_int(raw: str | None) -> int | None:
 
 
 def _inherit_call_chain_vars() -> tuple[str, int | None]:
-    """Read CALL_CHAIN and MAX_DEPTH from os.environ, walking Linux /proc ancestors if stripped."""
+    """Read CALL_CHAIN and MAX_DEPTH from os.environ, walking Linux /proc ancestors (including PID 1) if stripped."""
     raw_chain = str(os.environ.get(CALL_CHAIN_ENV_VAR, "") or "")
     parsed_max = _parse_nonneg_int(os.environ.get(MAX_DEPTH_ENV_VAR))
     if (not raw_chain.strip() or parsed_max is None) and has_linux_proc():
@@ -119,7 +119,7 @@ def _inherit_call_chain_vars() -> tuple[str, int | None]:
             if info is None:
                 break
             ppid = info[1]
-            if ppid <= 1 or ppid in seen:
+            if ppid <= 0 or ppid == cur_pid or ppid in seen:
                 break
             seen.add(ppid)
             anc = _read_linux_proc_env_vars(ppid, (CALL_CHAIN_ENV_VAR, MAX_DEPTH_ENV_VAR))
@@ -129,10 +129,28 @@ def _inherit_call_chain_vars() -> tuple[str, int | None]:
                 anc_max = _parse_nonneg_int(anc.get(MAX_DEPTH_ENV_VAR))
                 if anc_max is not None:
                     parsed_max = anc_max
-            if raw_chain.strip() and parsed_max is not None:
+            if (raw_chain.strip() and parsed_max is not None) or ppid == 1:
                 break
             cur_pid = ppid
     return raw_chain, parsed_max
+
+
+def parse_events_ident(raw: Any) -> tuple[int, int] | None:
+    """Parse persisted events_ident; None -> absent (legacy), malformed non-None -> (-1, -1) fail-closed."""
+    if raw is None:
+        return None
+    if (
+        isinstance(raw, list)
+        and len(raw) == 2
+        and isinstance(raw[0], int)
+        and not isinstance(raw[0], bool)
+        and isinstance(raw[1], int)
+        and not isinstance(raw[1], bool)
+        and raw[0] >= 0
+        and raw[1] >= 0
+    ):
+        return (raw[0], raw[1])
+    return (-1, -1)
 
 
 def guard_call_chain_env(

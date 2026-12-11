@@ -2655,3 +2655,117 @@ async def test_round11_omp_ancestor_guard_transient_eio_and_disk_cancel_terminat
 
     await fresh.shutdown()
     await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_round12_omp_pid1_ancestor_terminated_reconcile_same_server_eio_retry_and_malformed_ident(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cli_agents_mcp import runtime as rt
+
+    # 1. [R12 #1] Ancestor /proc walk inspects PID 1 (container entrypoint CLI) before stopping
+    monkeypatch.delenv(CALL_CHAIN_ENV_VAR, raising=False)
+    monkeypatch.delenv(MAX_DEPTH_ENV_VAR, raising=False)
+    monkeypatch.setattr(rt, "_read_linux_proc_stat", lambda pid: ("S", 1, 1, 100) if pid != 1 else ("S", 0, 1, 1))
+    monkeypatch.setattr(
+        rt,
+        "_read_linux_proc_env_vars",
+        lambda pid, keys: {CALL_CHAIN_ENV_VAR: "omp", MAX_DEPTH_ENV_VAR: "1"} if pid == 1 else {},
+    )
+    with pytest.raises(ValueError, match="Recursive CLI invocation blocked"):
+        guard_and_extend_call_chain("omp")
+    with pytest.raises(ValueError, match="Nested CLI call depth limit exceeded"):
+        guard_and_extend_call_chain("codex")
+    monkeypatch.undo()
+
+    # 4. [R12 #4] parse_events_ident fails closed on malformed non-None values
+    assert rt.parse_events_ident(None) is None
+    assert rt.parse_events_ident([7, 42]) == (7, 42)
+    assert rt.parse_events_ident([True, 42]) == (-1, -1)
+    assert rt.parse_events_ident("corrupt") == (-1, -1)
+
+    fake = _make_fake_omp(tmp_path)
+    state = tmp_path / "r12_omp_state"
+    mgr = OmpJobManager(state_dir=state, omp_bin=str(fake), cancel_grace_sec=0.3)
+
+    # 3. [R12 #3] Transient EIO (even with skipped_msg=True before EIO) never sets answer_unrecoverable=True,
+    #    and retrying wait() on the SAME owning server recovers final_text, saves final.txt, and marks state="done"!
+    monkeypatch.setattr(omp_manager_mod, "DEFAULT_STREAM_LIMIT", 2048)
+    monkeypatch.setattr(omp_manager_mod, "MAX_REPLAY_MATCH_LINE_BYTES", 8192)
+    orig_of = omp_manager_mod._recover_text_from_omp_events_open_file
+
+    def eio_after_skip_of(fobj):
+        with fobj:
+            pass
+        return "", True, False, True  # Both skipped_msg=True AND read_error=True!
+
+    monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", eio_after_skip_of)
+    j_eio = await mgr.start(prompt="MODE=OVERSIZED_FINAL_RECOVERABLE", cwd=str(tmp_path))
+    r_fail = await mgr.wait(j_eio["job_id"])
+    assert r_fail["state"] == "failed"
+    assert r_fail["final_text"] == ""
+    assert mgr._jobs[j_eio["job_id"]].answer_unrecoverable is False
+    assert mgr._jobs[j_eio["job_id"]].replay_read_failed is True
+
+    # EIO clears -> retry wait() on the SAME owning manager!
+    monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", orig_of)
+    r_ok = await mgr.wait(j_eio["job_id"])
+    assert r_ok["state"] == "done"
+    assert r_ok.get("error") is None
+    assert r_ok["final_text"].startswith("RECOVERED_BIG:")
+    assert (state / j_eio["job_id"] / "final.txt").read_text(encoding="utf-8").startswith("RECOVERED_BIG:")
+    assert json.loads((state / j_eio["job_id"] / "meta.json").read_text())["state"] == "done"
+    monkeypatch.undo()
+
+    # 2. [R12 #2] Dead owner + dead child group with terminated=False reconciles terminated=True on disk cancel()
+    gone_id = "omp-deadbeef99990001"
+    (state / gone_id).mkdir(parents=True)
+    (state / gone_id / "meta.json").write_text(
+        json.dumps(
+            {
+                "job_id": gone_id,
+                "session_id": "s-gone",
+                "state": "running",
+                "terminated": False,
+                "pid": 99999999,
+                "proc_start_time": 1,
+                "launch_provenance": "env",
+                "owner_pid": 99999999,
+                "owner_start_time": 1,
+                "cwd": str(tmp_path),
+                "telemetry": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    c_gone = await mgr.cancel(gone_id)
+    assert c_gone["state"] == "failed"
+    assert c_gone["terminated"] is True
+
+    # 4b. [R12 #4] Malformed non-None events_ident in meta.json fails closed on disk wait()
+    bad_id = "omp-deadbeef99990002"
+    bad_dir = state / bad_id
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "events.jsonl").write_text(
+        json.dumps({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "SHOULD_NOT_BYPASS"}]}}) + "\n",
+        encoding="utf-8",
+    )
+    (bad_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "job_id": bad_id,
+                "session_id": "s-bad",
+                "state": "done",
+                "terminated": True,
+                "events_ident": [True, 123],
+                "cwd": str(tmp_path),
+                "telemetry": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_res = await mgr.wait(bad_id)
+    assert bad_res["state"] == "failed"
+    assert "SHOULD_NOT_BYPASS" not in bad_res["final_text"]
+
+    await mgr.shutdown()

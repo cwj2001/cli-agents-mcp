@@ -51,6 +51,7 @@ from ..runtime import (
     open_job_dir_fd,
     open_regular_read_fd,
     open_state_root_fd,
+    parse_events_ident,
     read_artifact_text,
     resolve_binary,
     sanitize_utf8_text,
@@ -283,6 +284,7 @@ class OmpJob:
     events_ident: tuple[int, int] | None = None
     spool_complete: bool = True
     answer_unrecoverable: bool = False
+    replay_read_failed: bool = False
     active_replays: int = 0
     job_dir_fd: int | None = field(default=None, repr=False)
     telemetry: OmpTelemetry = field(default_factory=OmpTelemetry)
@@ -476,6 +478,7 @@ class OmpJobManager:
                     and tracked_job.state in TERMINAL_STATES
                     and tracked_job.persisted_terminal
                     and tracked_job.terminated
+                    and not tracked_job.replay_read_failed
                     and (not tracked_job.telemetry.final_text or tracked_job.final_text_saved)
                 ):
                     tracked_job.close_dir_fd()
@@ -550,6 +553,7 @@ class OmpJobManager:
             job.persisted_terminal
             and job.terminated
             and job.active_replays == 0
+            and not job.replay_read_failed
             and (not job.telemetry.final_text or job.final_text_saved)
         ):
             job.close_dir_fd()
@@ -694,6 +698,7 @@ class OmpJobManager:
             if j.persisted_terminal
             and j.terminated
             and j.active_replays == 0
+            and not j.replay_read_failed
             and (not j.telemetry.final_text or j.final_text_saved)
             and j.state in TERMINAL_STATES
             and j.done_event.is_set()
@@ -1717,29 +1722,31 @@ class OmpJobManager:
                             or (oversized_agent_end_after_final_text and not has_live_text),
                             None,
                         )
+                    transient_eio = replay_read_err and read_ident is not None
                     if oversized_msg_after_final_text and (
                         replay_read_err or skipped_msg or not recovered
                     ):
                         unrecovered_oversized = True
-                        permanently_unrecoverable = (
-                            skipped_msg
-                            or (not replay_read_err and not recovered)
-                            or (replay_read_err and read_ident is None)
-                        )
+                        if transient_eio:
+                            job.replay_read_failed = True
+                        else:
+                            permanently_unrecoverable = True
                         job.telemetry.final_text = ""
                     elif oversized_agent_end_after_final_text and not has_live_text and (
                         replay_read_err or skipped_agent_end or not recovered
                     ):
                         unrecovered_oversized = True
-                        permanently_unrecoverable = (
-                            skipped_agent_end
-                            or (not replay_read_err and not recovered)
-                            or (replay_read_err and read_ident is None)
-                        )
+                        if transient_eio:
+                            job.replay_read_failed = True
+                        else:
+                            permanently_unrecoverable = True
                         job.telemetry.final_text = ""
                     elif replay_read_err and not has_live_text:
                         unrecovered_oversized = True
-                        permanently_unrecoverable = read_ident is None
+                        if transient_eio:
+                            job.replay_read_failed = True
+                        else:
+                            permanently_unrecoverable = True
                         job.telemetry.final_text = ""
                     elif recovered and not replay_read_err:
                         job.telemetry.final_text = recovered
@@ -1854,6 +1861,7 @@ class OmpJobManager:
                 job.persisted_terminal
                 and job.terminated
                 and job.active_replays == 0
+                and not job.replay_read_failed
                 and (not job.telemetry.final_text or job.final_text_saved)
             ):
                 job.close_dir_fd()
@@ -1932,6 +1940,8 @@ class OmpJobManager:
                             or f"Unverified child group pid={pgid} is still alive after job finished; "
                             f"blocking resume without sending automatic signals."
                         )
+                    else:
+                        meta["terminated"] = True
                 else:
                     meta["state"] = "running"
             else:
@@ -1961,6 +1971,7 @@ class OmpJobManager:
                             meta.get("error")
                             or "Process is no longer alive (server may have restarted). Use omp_resume(mode='restore')."
                         )
+                    meta["terminated"] = True
                     meta["idle_sec"] = 0.0
         return meta
 
@@ -2024,6 +2035,31 @@ class OmpJobManager:
             finally:
                 if progress_cb is not None and progress_cb in job.progress_callbacks:
                     job.progress_callbacks.remove(progress_cb)
+            if (
+                job.replay_read_failed
+                and not job.telemetry.final_text
+                and not job.answer_unrecoverable
+                and job.events_ident is not None
+            ):
+                rec, sk_msg, sk_ae, r_err, r_ident = await self._recover_events_async(
+                    job.job_id, job=job, expected_ident=job.events_ident
+                )
+                if not r_err:
+                    job.replay_read_failed = False
+                    if sk_msg or (sk_ae and not rec):
+                        job.answer_unrecoverable = True
+                        job.persisted_terminal = False
+                    elif rec:
+                        job.telemetry.final_text = sanitize_utf8_text(rec)
+                        job.final_text_saved = False
+                        if job.exit_code == 0 and job.state == "failed":
+                            job.state = "done"
+                            job.error = None
+                        job.persisted_terminal = False
+                elif r_ident is None:
+                    job.replay_read_failed = False
+                    job.answer_unrecoverable = True
+                    job.persisted_terminal = False
             self._maybe_retry_terminal_persist(job)
             source: Path | None = None
             if job.final_text_saved:
@@ -2059,15 +2095,7 @@ class OmpJobManager:
                 if final_text:
                     source_path = verify_artifact_path_matches_fd(dir_fd, "final.txt", job_dir / "final.txt")
         if not final_text and not meta.get("answer_unrecoverable"):
-            raw_ev_ident = meta.get("events_ident")
-            expected_ev_ident: tuple[int, int] | None = (
-                (int(raw_ev_ident[0]), int(raw_ev_ident[1]))
-                if isinstance(raw_ev_ident, list)
-                and len(raw_ev_ident) == 2
-                and isinstance(raw_ev_ident[0], int)
-                and isinstance(raw_ev_ident[1], int)
-                else None
-            )
+            expected_ev_ident = parse_events_ident(meta.get("events_ident"))
             recovered, skipped_msg, skipped_agent_end, replay_read_err, read_ident = (
                 await self._recover_events_async(job_id, expected_ident=expected_ev_ident)
             )

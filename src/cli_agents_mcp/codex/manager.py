@@ -52,6 +52,7 @@ from ..runtime import (
     open_job_dir_fd,
     open_regular_read_fd,
     open_state_root_fd,
+    parse_events_ident,
     read_artifact_bytes,
     read_artifact_text,
     resolve_binary,
@@ -122,17 +123,7 @@ def _codex_replay_header_matches(header: bytes) -> bool:
 
 
 def _parse_events_ident(meta: dict[str, Any]) -> tuple[int, int] | None:
-    raw = meta.get("events_ident")
-    if (
-        isinstance(raw, list)
-        and len(raw) == 2
-        and isinstance(raw[0], int)
-        and not isinstance(raw[0], bool)
-        and isinstance(raw[1], int)
-        and not isinstance(raw[1], bool)
-    ):
-        return (raw[0], raw[1])
-    return None
+    return parse_events_ident(meta.get("events_ident"))
 
 
 def _recover_thread_id_from_events_fd(
@@ -314,6 +305,7 @@ class CodexJob:
     events_ident: tuple[int, int] | None = None
     spool_complete: bool = True
     answer_unrecoverable: bool = False
+    replay_read_failed: bool = False
     active_replays: int = 0
     job_dir_fd: int | None = field(default=None, repr=False)
     telemetry: CodexTelemetry = field(default_factory=CodexTelemetry)
@@ -507,6 +499,7 @@ class CodexJobManager:
                     and tracked_job.state in TERMINAL_STATES
                     and tracked_job.persisted_terminal
                     and tracked_job.terminated
+                    and not tracked_job.replay_read_failed
                     and (not tracked_job.telemetry.final_text or tracked_job.final_text_saved)
                 ):
                     tracked_job.close_dir_fd()
@@ -581,6 +574,7 @@ class CodexJobManager:
             job.persisted_terminal
             and job.terminated
             and job.active_replays == 0
+            and not job.replay_read_failed
             and (not job.telemetry.final_text or job.final_text_saved)
         ):
             job.close_dir_fd()
@@ -680,6 +674,7 @@ class CodexJobManager:
             if j.persisted_terminal
             and j.terminated
             and j.active_replays == 0
+            and not j.replay_read_failed
             and (not j.telemetry.final_text or j.final_text_saved)
             and j.state in TERMINAL_STATES
             and j.done_event.is_set()
@@ -1541,19 +1536,22 @@ class CodexJobManager:
                             oversized_after_final_text,
                             None,
                         )
+                    transient_eio = replay_read_err and read_ident is not None
                     if oversized_after_final_text and (
                         replay_read_err or skipped_oversized or not recovered
                     ):
                         unrecovered_oversized = True
-                        permanently_unrecoverable = (
-                            skipped_oversized
-                            or (not replay_read_err and not recovered)
-                            or (replay_read_err and read_ident is None)
-                        )
+                        if transient_eio:
+                            job.replay_read_failed = True
+                        else:
+                            permanently_unrecoverable = True
                         job.telemetry.final_text = ""
                     elif replay_read_err and not streamed:
                         unrecovered_oversized = True
-                        permanently_unrecoverable = read_ident is None
+                        if transient_eio:
+                            job.replay_read_failed = True
+                        else:
+                            permanently_unrecoverable = True
                         job.telemetry.final_text = ""
                     elif recovered and not replay_read_err:
                         job.telemetry.final_text = recovered
@@ -1668,6 +1666,7 @@ class CodexJobManager:
                 job.persisted_terminal
                 and job.terminated
                 and job.active_replays == 0
+                and not job.replay_read_failed
                 and (not job.telemetry.final_text or job.final_text_saved)
             ):
                 job.close_dir_fd()
@@ -1741,6 +1740,8 @@ class CodexJobManager:
                             or f"Unverified child group pid={pgid} is still alive after job finished; "
                             f"blocking resume without sending automatic signals."
                         )
+                    else:
+                        meta["terminated"] = True
                 else:
                     meta["state"] = "running"
             else:
@@ -1770,6 +1771,7 @@ class CodexJobManager:
                             meta.get("error")
                             or "Process is no longer alive (server may have restarted). Use codex_resume if thread_id exists."
                         )
+                    meta["terminated"] = True
                     meta["idle_sec"] = 0.0
         return meta
 
@@ -1832,6 +1834,31 @@ class CodexJobManager:
             finally:
                 if progress_cb is not None and progress_cb in job.progress_callbacks:
                     job.progress_callbacks.remove(progress_cb)
+            if (
+                job.replay_read_failed
+                and not job.telemetry.final_text
+                and not job.answer_unrecoverable
+                and job.events_ident is not None
+            ):
+                rec, sk_ov, r_err, r_ident = await self._recover_events_async(
+                    job.job_id, job=job, expected_ident=job.events_ident
+                )
+                if not r_err:
+                    job.replay_read_failed = False
+                    if sk_ov:
+                        job.answer_unrecoverable = True
+                        job.persisted_terminal = False
+                    elif rec:
+                        job.telemetry.final_text = sanitize_utf8_text(rec).strip()
+                        job.final_text_saved = False
+                        if job.exit_code == 0 and job.state == "failed":
+                            job.state = "done"
+                            job.error = None
+                        job.persisted_terminal = False
+                elif r_ident is None:
+                    job.replay_read_failed = False
+                    job.answer_unrecoverable = True
+                    job.persisted_terminal = False
             self._maybe_retry_terminal_persist(job)
             source: Path | None = None
             if job.final_text_saved:

@@ -1221,3 +1221,102 @@ async def test_round11_codex_transient_eio_thread_id_ident_and_disk_cancel_termi
 
     await fresh.shutdown()
     await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_round12_codex_terminated_reconcile_same_server_eio_retry_and_malformed_ident(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _make_fake_codex(tmp_path)
+    repo = tmp_path / "repo_r12"
+    repo.mkdir()
+    state = tmp_path / "state_r12"
+    mgr = CodexJobManager(state_dir=state, codex_bin=str(fake), cancel_grace_sec=0.3)
+
+    # 1. [R12 #3] Transient EIO (even with skipped_oversized=True before EIO) keeps answer_unrecoverable=False
+    #    and retries cleanly on the SAME owning server's wait()!
+    monkeypatch.setattr(codex_manager_mod, "DEFAULT_STREAM_LIMIT", 2048)
+    monkeypatch.setattr(codex_manager_mod, "MAX_REPLAY_MATCH_LINE_BYTES", 8192)
+    orig_of = codex_manager_mod._recover_text_from_codex_events_open_file
+
+    def eio_after_skip_of(fobj):
+        with fobj:
+            pass
+        return "", True, True  # skipped_oversized=True AND read_error=True!
+
+    monkeypatch.setattr(codex_manager_mod, "_recover_text_from_codex_events_open_file", eio_after_skip_of)
+    j_eio = await mgr.start(prompt="MODE=OVERSIZED_FINAL_RECOVERABLE", cwd=str(repo))
+    r_fail = await mgr.wait(j_eio["job_id"])
+    assert r_fail["state"] == "failed"
+    assert r_fail["final_text"] == ""
+    assert mgr._jobs[j_eio["job_id"]].answer_unrecoverable is False
+    assert mgr._jobs[j_eio["job_id"]].replay_read_failed is True
+
+    monkeypatch.setattr(codex_manager_mod, "_recover_text_from_codex_events_open_file", orig_of)
+    r_ok = await mgr.wait(j_eio["job_id"])
+    assert r_ok["state"] == "done"
+    assert r_ok.get("error") is None
+    assert r_ok["final_text"].startswith("CODEX_RECOVERED_BIG:")
+    assert (state / j_eio["job_id"] / "final.txt").read_text(encoding="utf-8").startswith("CODEX_RECOVERED_BIG:")
+    assert json.loads((state / j_eio["job_id"] / "meta.json").read_text())["state"] == "done"
+    monkeypatch.undo()
+
+    # 2. [R12 #2] Dead owner + dead child group with terminated=False reconciles terminated=True on disk cancel()
+    gone_id = "codex-deadbeef99990001"
+    (state / gone_id).mkdir(parents=True)
+    (state / gone_id / "meta.json").write_text(
+        json.dumps(
+            {
+                "job_id": gone_id,
+                "thread_id": "tid-gone",
+                "kind": "exec",
+                "state": "running",
+                "terminated": False,
+                "pid": 99999999,
+                "proc_start_time": 1,
+                "launch_provenance": "env",
+                "owner_pid": 99999999,
+                "owner_start_time": 1,
+                "cwd": str(repo),
+                "sandbox": "read-only",
+                "telemetry": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    c_gone = await mgr.cancel(gone_id)
+    assert c_gone["state"] == "failed"
+    assert c_gone["terminated"] is True
+
+    # 3. [R12 #4] Malformed events_ident fails closed on both disk wait() and resume() thread recovery
+    bad_id = "codex-deadbeef99990002"
+    bad_dir = state / bad_id
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "events.jsonl").write_text(
+        json.dumps({"type": "thread.started", "thread_id": "tid-bypass"}) + "\n"
+        + json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "BYPASS_TEXT"}}) + "\n",
+        encoding="utf-8",
+    )
+    (bad_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "job_id": bad_id,
+                "thread_id": None,
+                "kind": "exec",
+                "state": "done",
+                "terminated": True,
+                "events_ident": [True, 123],
+                "cwd": str(repo),
+                "sandbox": "read-only",
+                "telemetry": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_wait = await mgr.wait(bad_id)
+    assert bad_wait["state"] == "failed"
+    assert "BYPASS_TEXT" not in bad_wait["final_text"]
+    with pytest.raises(ValueError, match="no recorded Codex thread_id"):
+        await mgr.resume(job_id=bad_id, prompt="must not bypass")
+
+    await mgr.shutdown()
