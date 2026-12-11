@@ -73,6 +73,13 @@ VALID_MODES = ("default", "plan", "accept-edits", "auto")
 VALID_RESUME_MODES = ("continue", "restore")
 DEFAULT_RESTORE_PROMPT = "Continue from where the previous turn was interrupted."
 ACTIVE_OR_ORPHAN_STATES = ("running", "orphaned", "orphaned_unverified")
+READ_ONLY_DENY_RULES = (
+    "write_file(*)",
+    "command(*)",
+    "mcp(*)",
+    "execute_url(*)",
+    "download_url(*)",
+)
 READ_ONLY_SETTINGS_JSON = json.dumps(
     {
         "agentMode": "",
@@ -82,13 +89,7 @@ READ_ONLY_SETTINGS_JSON = json.dumps(
         "enableTerminalSandbox": True,
         "permissions": {
             "allow": [],
-            "deny": [
-                "write_file(*)",
-                "command(*)",
-                "mcp(*)",
-                "execute_url(*)",
-                "download_url(*)",
-            ],
+            "deny": list(READ_ONLY_DENY_RULES),
         },
     },
     separators=(",", ":"),
@@ -1055,6 +1056,53 @@ class AgyJobManager:
 
         return cwd_path, clean_model, clean_effort, effective_mode, resolved_add_dirs
 
+    def _read_existing_deny_rules(self) -> list[str]:
+        """Read existing permissions.deny strings from settings.json (never secrets or allow rules)."""
+        cfg_path = self._config_dir / "settings.json"
+        if not cfg_path.is_file():
+            return []
+        try:
+            parsed = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError, ValueError, RecursionError):
+            return []
+        if not isinstance(parsed, dict):
+            return []
+        perms = parsed.get("permissions")
+        if not isinstance(perms, dict):
+            return []
+        raw_deny = perms.get("deny")
+        if not isinstance(raw_deny, list):
+            return []
+        rules: list[str] = []
+        for item in raw_deny:
+            if isinstance(item, str):
+                clean = sanitize_utf8_text(item.strip())
+                if clean and clean not in rules:
+                    rules.append(clean)
+        return rules
+
+    def _read_only_settings_json(self) -> str:
+        deny = list(READ_ONLY_DENY_RULES)
+        for rule in self._read_existing_deny_rules():
+            if rule not in deny:
+                deny.append(rule)
+        if len(deny) == len(READ_ONLY_DENY_RULES):
+            return READ_ONLY_SETTINGS_JSON
+        return json.dumps(
+            {
+                "agentMode": "",
+                "toolPermission": "request-review",
+                "artifactReviewPolicy": "asks-for-review",
+                "allowNonWorkspaceAccess": False,
+                "enableTerminalSandbox": True,
+                "permissions": {
+                    "allow": [],
+                    "deny": deny,
+                },
+            },
+            separators=(",", ":"),
+        )
+
     def _build_argv(
         self,
         agy_bin: str,
@@ -1079,7 +1127,7 @@ class AgyJobManager:
             "0s",
         ]
         if read_only:
-            argv.extend(["--settings", READ_ONLY_SETTINGS_JSON, "--sandbox"])
+            argv.extend(["--settings", self._read_only_settings_json(), "--sandbox"])
         else:
             if mode == "default":
                 argv.extend(["--settings", DEFAULT_MODE_SETTINGS_JSON])

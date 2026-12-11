@@ -166,6 +166,7 @@ async def test_opencode_start_resume_fork_flags_validation_and_recursion_guard(
     mgr = OpencodeJobManager(
         state_dir=state,
         opencode_bin=str(fake),
+        config_dir=tmp_path / "oc_empty_cfg",
         watchdog_interval_sec=0.1,
         cancel_grace_sec=0.4,
         reader_eof_grace_sec=0.25,
@@ -219,6 +220,7 @@ async def test_opencode_start_resume_fork_flags_validation_and_recursion_guard(
     assert cfg_obj["agent"]["plan"]["temperature"] == 0.2
     assert cfg_obj["agent"]["plan"]["permission"] == cfg_obj["permission"]
     assert cfg_obj["agent"]["build"] == {"temperature": 0.7}
+    assert "agents" not in cfg_obj
     assert "--model openai/gpt-6.2-sol#high" in res["final_text"]
     assert "--agent plan" in res["final_text"]
     assert "--worktree review-wt" in res["final_text"]
@@ -244,6 +246,68 @@ async def test_opencode_start_resume_fork_flags_validation_and_recursion_guard(
     assert "--model openai/gpt-6.2-sol#low" in cont_res["final_text"]
     assert "--agent plan" in cont_res["final_text"]
     monkeypatch.delenv("OPENCODE_CONFIG_CONTENT", raising=False)
+
+    # 2b. Preserve user read/search deny rules (both OPENCODE_CONFIG_CONTENT and disk opencode.jsonc)
+    #     in last-match-wins order AND override plural agents.plan.permission / strip agents.plan.permissions
+    oc_cfg_dir = tmp_path / "oc_deny_cfg"
+    oc_cfg_dir.mkdir()
+    (oc_cfg_dir / "opencode.jsonc").write_text(
+        """{
+          // disk deny rule must never be wiped by read_only=True
+          "permission": {
+            "read": {".npmrc": "deny", "*.env.example": "deny"},
+            "grep": {"secrets/**": "deny"},
+          },
+        }""",
+        encoding="utf-8",
+    )
+    mgr_deny = OpencodeJobManager(
+        state_dir=tmp_path / "state_oc_deny",
+        opencode_bin=str(fake),
+        config_dir=oc_cfg_dir,
+    )
+    monkeypatch.setenv(
+        "OPENCODE_CONFIG_CONTENT",
+        """{
+          "permission": {
+            "read": {"*": "allow", "private-config.json": "deny"},
+            "glob": "deny",
+          },
+          "permissions": [
+            {"action": "read", "resource": "vault.yaml", "effect": "deny"},
+            {"action": "bash", "resource": "*", "effect": "allow"},
+          ],
+          "agents": {
+            "plan": {
+              "temperature": 0.1,
+              "permission": {"*": "allow", "bash": "allow", "read": {".netrc": "deny"}},
+              "permissions": [{"action": "edit", "resource": "*", "effect": "allow"}],
+            },
+          },
+        }""",
+    )
+    try:
+        j_den = await mgr_deny.start(prompt="preserve denies", cwd=str(repo), read_only=True)
+        r_den = await mgr_deny.wait(j_den["job_id"])
+        assert r_den["state"] == "done"
+        den_cfg = json.loads(r_den["final_text"].split("|CFG:", 1)[1])
+        read_rules = den_cfg["permission"]["read"]
+        read_keys = list(read_rules.keys())
+        assert read_keys[0] == "*" and read_rules["*"] == "allow"
+        for secret_pat in (".npmrc", "*.env.example", "private-config.json", "vault.yaml", ".netrc"):
+            assert read_rules[secret_pat] == "deny"
+            assert read_keys.index(secret_pat) > read_keys.index("*")
+        assert den_cfg["permission"]["grep"] == {"*": "allow", "secrets/**": "deny"}
+        assert den_cfg["permission"]["glob"] == "deny"
+        assert den_cfg["permission"]["*"] == "deny"
+        assert "permissions" not in den_cfg
+        assert den_cfg["agent"]["plan"]["permission"] == den_cfg["permission"]
+        assert den_cfg["agents"]["plan"]["temperature"] == 0.1
+        assert "permissions" not in den_cfg["agents"]["plan"]
+        assert den_cfg["agents"]["plan"]["permission"] == den_cfg["permission"]
+    finally:
+        monkeypatch.delenv("OPENCODE_CONFIG_CONTENT", raising=False)
+        await mgr_deny.shutdown()
 
     # 3. Resume fork releases parent lock once new forked session_id binds so parent can run concurrently
     forked = await mgr.resume(job_id=started["job_id"], prompt="MODE=SLOW_FORK", mode="fork")

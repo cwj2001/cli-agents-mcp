@@ -157,6 +157,7 @@ async def test_agy_start_resume_restore_flags_validation_and_recursion_guard(
     mgr = AgyJobManager(
         state_dir=state,
         agy_bin=str(fake),
+        config_dir=tmp_path / "empty_agy_cfg",
         watchdog_interval_sec=0.1,
         cancel_grace_sec=0.4,
         reader_eof_grace_sec=0.25,
@@ -231,6 +232,59 @@ async def test_agy_start_resume_restore_flags_validation_and_recursion_guard(
     assert rest_res["state"] == "done"
     assert "Continue from where the previous turn was interrupted." in rest_res["final_text"]
     assert f"--settings {agy_manager_mod.READ_ONLY_SETTINGS_JSON}" in rest_res["final_text"]
+
+    # 2b. Preserve existing permissions.deny from settings.json (e.g. read_file denies) while wiping allow
+    cfg_deny = tmp_path / "agy_deny_cfg"
+    cfg_deny.mkdir()
+    (cfg_deny / "settings.json").write_text(
+        json.dumps(
+            {
+                "permissions": {
+                    "allow": ["command(*)", "write_file(*)"],
+                    "deny": ["read_file(/home/user/.ssh)", "write_file(*)", "  read_file(/etc/shadow)  "],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    mgr_deny = AgyJobManager(state_dir=tmp_path / "state_deny", agy_bin=str(fake), config_dir=cfg_deny)
+    try:
+        j_ud = await mgr_deny.start(prompt="check user deny merge", cwd=str(repo), read_only=True)
+        r_ud = await mgr_deny.wait(j_ud["job_id"])
+        assert r_ud["state"] == "done"
+        argv_part = r_ud["final_text"].split("|ARGV:", 1)[1]
+        settings_str = argv_part.split("--settings ", 1)[1].split(" --sandbox", 1)[0]
+        merged_cfg = json.loads(settings_str)
+        assert merged_cfg["permissions"]["allow"] == []
+        assert merged_cfg["permissions"]["deny"] == [
+            "write_file(*)",
+            "command(*)",
+            "mcp(*)",
+            "execute_url(*)",
+            "download_url(*)",
+            "read_file(/home/user/.ssh)",
+            "read_file(/etc/shadow)",
+        ]
+        # Resume also preserves merged denies
+        j_ud2 = await mgr_deny.resume(job_id=j_ud["job_id"], prompt="follow up")
+        r_ud2 = await mgr_deny.wait(j_ud2["job_id"])
+        assert "read_file(/home/user/.ssh)" in r_ud2["final_text"]
+        assert "read_file(/etc/shadow)" in r_ud2["final_text"]
+    finally:
+        await mgr_deny.shutdown()
+
+    # Malformed settings.json is silently ignored without breaking read_only=True
+    cfg_bad = tmp_path / "agy_bad_cfg"
+    cfg_bad.mkdir()
+    (cfg_bad / "settings.json").write_text("{not valid json", encoding="utf-8")
+    mgr_bad = AgyJobManager(state_dir=tmp_path / "state_bad", agy_bin=str(fake), config_dir=cfg_bad)
+    try:
+        j_bad_cfg = await mgr_bad.start(prompt="bad cfg fallback", cwd=str(repo), read_only=True)
+        r_bad_cfg = await mgr_bad.wait(j_bad_cfg["job_id"])
+        assert r_bad_cfg["state"] == "done"
+        assert f"--settings {agy_manager_mod.READ_ONLY_SETTINGS_JSON}" in r_bad_cfg["final_text"]
+    finally:
+        await mgr_bad.shutdown()
 
     # Non-read-only start/resume uses --mode (or default agentMode="") and NEVER injects read-only deny settings
     rw = await mgr.start(prompt="implement fix", cwd=str(repo), read_only=False, mode="accept-edits")

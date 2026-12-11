@@ -70,6 +70,7 @@ from ..runtime import (
 from .events import OpencodeTelemetry
 
 VALID_RESUME_MODES = ("continue", "fork")
+READ_ONLY_ALLOWED_TOOLS = ("read", "grep", "glob", "list", "ls")
 READ_ONLY_PERMISSION_MAP: dict[str, Any] = {
     "*": "deny",
     "read": {
@@ -105,10 +106,69 @@ OPENCODE_NON_TEXT_NEEDLES = (
 _PERMANENT_OPEN_ERRNOS = (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EISDIR, errno.ENXIO)
 
 
-def _read_only_permission_map() -> dict[str, Any]:
-    return {
-        k: dict(v) if isinstance(v, dict) else v for k, v in READ_ONLY_PERMISSION_MAP.items()
-    }
+def _copy_permission_map(perm_map: dict[str, Any]) -> dict[str, Any]:
+    return {k: dict(v) if isinstance(v, dict) else v for k, v in perm_map.items()}
+
+
+def _read_only_permission_map(*existing_cfgs: dict[str, Any]) -> dict[str, Any]:
+    """Build default-deny read-only permission map while preserving existing user read/search denies."""
+    merged = _copy_permission_map(READ_ONLY_PERMISSION_MAP)
+
+    def _apply_deny(tool: str, pattern: str | None) -> None:
+        if tool not in READ_ONLY_ALLOWED_TOOLS:
+            return
+        if pattern is None or pattern == "*":
+            merged[tool] = "deny"
+            return
+        cur = merged.get(tool)
+        if cur == "deny":
+            return
+        if not isinstance(cur, dict):
+            cur = {"*": "allow"}
+            merged[tool] = cur
+        # Re-insert at end so last-match-wins keeps operator denies above earlier allow rules.
+        cur.pop(pattern, None)
+        cur[pattern] = "deny"
+
+    def _harvest_block(block: Any) -> None:
+        if not isinstance(block, dict):
+            return
+        perm = block.get("permission")
+        if isinstance(perm, dict):
+            for tool in READ_ONLY_ALLOWED_TOOLS:
+                rule = perm.get(tool)
+                if isinstance(rule, str) and rule.strip().lower() == "deny":
+                    _apply_deny(tool, None)
+                elif isinstance(rule, dict):
+                    for pat, decision in rule.items():
+                        if (
+                            isinstance(pat, str)
+                            and pat.strip()
+                            and isinstance(decision, str)
+                            and decision.strip().lower() == "deny"
+                        ):
+                            _apply_deny(tool, pat.strip())
+        legacy = block.get("permissions")
+        if isinstance(legacy, list):
+            for item in legacy:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("effect") or "").strip().lower() != "deny":
+                    continue
+                tool = str(item.get("action") or "").strip().lower()
+                res = item.get("resource")
+                pat = res.strip() if isinstance(res, str) and res.strip() else None
+                _apply_deny(tool, pat)
+
+    for cfg in existing_cfgs:
+        if not isinstance(cfg, dict):
+            continue
+        _harvest_block(cfg)
+        for key in ("agent", "agents"):
+            section = cfg.get(key)
+            if isinstance(section, dict):
+                _harvest_block(section.get("plan"))
+    return merged
 
 
 def _strip_jsonc(raw: str) -> str:
@@ -856,6 +916,22 @@ class OpencodeJobManager:
             ),
         )
 
+    def _read_disk_config_dicts(self) -> list[dict[str, Any]]:
+        """Read existing opencode.json / opencode.jsonc dicts from _config_dir (silently ignoring errors)."""
+        found: list[dict[str, Any]] = []
+        for name in ("opencode.json", "opencode.jsonc"):
+            cfg_path = self._config_dir / name
+            if not cfg_path.is_file():
+                continue
+            try:
+                raw = cfg_path.read_text(encoding="utf-8", errors="replace")
+                parsed = json.loads(_strip_jsonc(raw))
+                if isinstance(parsed, dict):
+                    found.append(parsed)
+            except (OSError, json.JSONDecodeError, ValueError, RecursionError):
+                continue
+        return found
+
     def _child_env(
         self,
         opencode_bin: str,
@@ -873,8 +949,8 @@ class OpencodeJobManager:
             extra.update(call_chain_env)
         env = build_child_env(binary_bin_dirs(opencode_bin), extra_env=extra or None)
         if read_only:
-            # Enforce default-deny + read-only allowlist in BOTH global permission and agent.plan.permission
-            # so neither per-agent user overrides nor MCP write tools can write or run shell commands.
+            # Enforce default-deny + read-only allowlist across global permission, agent.plan,
+            # and (when present) plural agents.plan while preserving user read/search deny rules.
             cfg: dict[str, Any] = {}
             raw_existing = env.get("OPENCODE_CONFIG_CONTENT")
             if raw_existing:
@@ -884,16 +960,30 @@ class OpencodeJobManager:
                         cfg = parsed
                 except (json.JSONDecodeError, ValueError, RecursionError):
                     cfg = {}
+            disk_cfgs = self._read_disk_config_dicts()
+            ro_perm = _read_only_permission_map(*disk_cfgs, cfg)
             cfg.pop("permissions", None)
-            cfg["permission"] = _read_only_permission_map()
-            raw_agents = cfg.get("agent")
-            agent_cfg = dict(raw_agents) if isinstance(raw_agents, dict) else {}
+            cfg["permission"] = _copy_permission_map(ro_perm)
+            raw_agent = cfg.get("agent")
+            agent_cfg = dict(raw_agent) if isinstance(raw_agent, dict) else {}
             raw_plan = agent_cfg.get("plan")
             plan_cfg = dict(raw_plan) if isinstance(raw_plan, dict) else {}
             plan_cfg.pop("permissions", None)
-            plan_cfg["permission"] = _read_only_permission_map()
+            plan_cfg["permission"] = _copy_permission_map(ro_perm)
             agent_cfg["plan"] = plan_cfg
             cfg["agent"] = agent_cfg
+            has_plural_agents = isinstance(cfg.get("agents"), dict) or any(
+                isinstance(d.get("agents"), dict) for d in disk_cfgs
+            )
+            if has_plural_agents:
+                raw_agents = cfg.get("agents")
+                agents_cfg = dict(raw_agents) if isinstance(raw_agents, dict) else {}
+                raw_agents_plan = agents_cfg.get("plan")
+                agents_plan_cfg = dict(raw_agents_plan) if isinstance(raw_agents_plan, dict) else {}
+                agents_plan_cfg.pop("permissions", None)
+                agents_plan_cfg["permission"] = _copy_permission_map(ro_perm)
+                agents_cfg["plan"] = agents_plan_cfg
+                cfg["agents"] = agents_cfg
             env["OPENCODE_CONFIG_CONTENT"] = json.dumps(cfg)
         return env
 

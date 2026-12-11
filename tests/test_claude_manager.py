@@ -337,14 +337,22 @@ async def test_claude_start_wait_status_resume_fork_and_validation(
         assert rf["final_text"] == "forked:branch X"
         assert rf["session_id"] == fork_sid
 
-        # Managed-workstation fallback: when managed-mcp.json exists, skip --strict-mcp-config and use --disallowed-tools mcp__*
+        # Managed-workstation fallback: when managed-mcp.json exists, skip --strict-mcp-config and
+        # disallow both mcp__* tools AND MCP resource tools (ReadMcpResourceTool, ListMcpResourcesTool)
         monkeypatch.setattr(claude_manager_mod, "_has_managed_mcp_config", lambda: True)
+        expected_disallowed = "mcp__*,ReadMcpResourceTool,ListMcpResourcesTool"
         hm = await mgr.start(prompt="managed ro", cwd=str(work_dir), read_only=True)
         await mgr.wait(hm["job_id"])
         rec_m = json.loads(record_file.read_text(encoding="utf-8"))
         assert "--strict-mcp-config" not in rec_m["argv"]
-        assert rec_m["argv"][rec_m["argv"].index("--disallowed-tools") + 1] == "mcp__*"
+        assert rec_m["argv"][rec_m["argv"].index("--disallowed-tools") + 1] == expected_disallowed
         assert rec_m["argv"][rec_m["argv"].index("--settings") + 1] == READ_ONLY_SETTINGS_JSON
+
+        hm_nomcp = await mgr.start(prompt="managed no_mcp", cwd=str(work_dir), no_mcp=True)
+        await mgr.wait(hm_nomcp["job_id"])
+        rec_nm = json.loads(record_file.read_text(encoding="utf-8"))
+        assert "--strict-mcp-config" not in rec_nm["argv"]
+        assert rec_nm["argv"][rec_nm["argv"].index("--disallowed-tools") + 1] == expected_disallowed
 
         # Non-worktree writable job: no disableAllHooks, and fork does NOT pass --worktree
         monkeypatch.setattr(claude_manager_mod, "_has_managed_mcp_config", lambda: False)

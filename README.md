@@ -60,7 +60,7 @@ src/cli_agents_mcp/
 
 ### `claude` (`python3 -m cli_agents_mcp.claude`)
 - `claude_models` — non-secret configured defaults/aliases from `~/.claude/settings.json`, valid effort levels, and permission modes
-- `claude_start` — non-blocking `claude -p --output-format stream-json --verbose --include-partial-messages` run (`model`, `effort`, `read_only` -> `--permission-mode plan --tools Read,Grep,Glob --settings '{"disableAllHooks":true}'` with MCP disabled via `--strict-mcp-config`, falling back to `--disallowed-tools mcp__*` on managed workstations, `permission_mode`, `tools`, `allowed_tools`, `no_mcp`, `max_budget_usd`, `add_dirs`, `worktree`, `idle_timeout_sec`)
+- `claude_start` — non-blocking `claude -p --output-format stream-json --verbose --include-partial-messages` run (`model`, `effort`, `read_only` -> `--permission-mode plan --tools Read,Grep,Glob --settings '{"disableAllHooks":true}'` with MCP disabled via `--strict-mcp-config`, falling back to `--disallowed-tools mcp__*,ReadMcpResourceTool,ListMcpResourcesTool` on managed workstations, `permission_mode`, `tools`, `allowed_tools`, `no_mcp`, `max_budget_usd`, `add_dirs`, `worktree`, `idle_timeout_sec`)
 - `claude_wait` — event-driven wait with live MCP progress updates
 - `claude_status` — live telemetry or job list
 - `claude_resume` — continue (`mode="continue"`), restore (`mode="restore"`), or fork (`mode="fork"`) a session

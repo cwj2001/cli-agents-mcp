@@ -74,6 +74,7 @@ VALID_PERMISSION_MODES = ("plan", "dontAsk", "acceptEdits", "auto", "bypassPermi
 VALID_RESUME_MODES = ("continue", "restore", "fork")
 READ_ONLY_TOOLS = "Read,Grep,Glob"
 READ_ONLY_SETTINGS_JSON = '{"disableAllHooks":true}'
+MANAGED_NO_MCP_DISALLOWED_TOOLS = "mcp__*,ReadMcpResourceTool,ListMcpResourcesTool"
 MANAGED_MCP_CONFIG_PATHS = (
     Path("/etc/claude-code/managed-mcp.json"),
     Path("/Library/Application Support/ClaudeCode/managed-mcp.json"),
@@ -934,7 +935,7 @@ class ClaudeJobManager:
                 ]
             )
             if _has_managed_mcp_config():
-                argv.extend(["--disallowed-tools", "mcp__*"])
+                argv.extend(["--disallowed-tools", MANAGED_NO_MCP_DISALLOWED_TOOLS])
             else:
                 argv.append("--strict-mcp-config")
         else:
@@ -945,7 +946,7 @@ class ClaudeJobManager:
                 argv.extend(["--allowedTools", allowed_tools])
             if no_mcp:
                 if _has_managed_mcp_config():
-                    argv.extend(["--disallowed-tools", "mcp__*"])
+                    argv.extend(["--disallowed-tools", MANAGED_NO_MCP_DISALLOWED_TOOLS])
                 else:
                     argv.append("--strict-mcp-config")
 
