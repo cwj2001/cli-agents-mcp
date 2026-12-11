@@ -238,3 +238,69 @@ def test_ast_edit_noop_and_unapplied_preview_not_recorded() -> None:
         0.0,
     )
     assert tel.touched_files == []
+
+
+def test_resolve_apply_records_ast_edit_files_and_discard_does_not() -> None:
+    tel = OmpTelemetry()
+    # 1. ast_edit stages preview (applied=False) -> not recorded yet
+    tel.apply_event(
+        {"type": "tool_execution_start", "toolCallId": "a1", "toolName": "ast_edit", "args": {"paths": ["src/a.py"]}},
+        1.0,
+        0.0,
+    )
+    tel.apply_event(
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "a1",
+            "toolName": "ast_edit",
+            "isError": False,
+            "result": {"details": {"applied": False, "files": ["src/a.py"]}},
+        },
+        1.5,
+        0.0,
+    )
+    assert tel.touched_files == []
+
+    # 2. resolve with action="discard" must NOT record files
+    tel.apply_event(
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "r0",
+            "toolName": "resolve",
+            "isError": False,
+            "result": {
+                "details": {
+                    "action": "discard",
+                    "sourceToolName": "ast_edit",
+                    "sourceResultDetails": {"files": ["src/discarded.py"]},
+                }
+            },
+        },
+        1.8,
+        0.0,
+    )
+    assert tel.touched_files == []
+
+    # 3. resolve with action="apply" records sourceResultDetails files
+    tel.apply_event(
+        {
+            "type": "tool_execution_end",
+            "toolCallId": "r1",
+            "toolName": "resolve",
+            "isError": False,
+            "result": {
+                "details": {
+                    "action": "apply",
+                    "sourceToolName": "ast_edit",
+                    "sourceResultDetails": {
+                        "applied": True,
+                        "files": ["src/a.py"],
+                        "fileChanges": [{"path": "src/b.py", "count": 2}],
+                    },
+                }
+            },
+        },
+        2.0,
+        0.0,
+    )
+    assert tel.touched_files == ["src/a.py", "src/b.py"]

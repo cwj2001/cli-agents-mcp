@@ -49,30 +49,70 @@ def _extract_mutated_paths(args: Any) -> list[str]:
     return found
 
 
-def _extract_paths_from_result(result: Any) -> tuple[bool, list[str]]:
-    """Extract authoritative changed file paths from structured tool results (e.g. ast_edit).
+def _collect_paths_from_details(details: Any) -> tuple[bool, list[str]]:
+    if not isinstance(details, dict):
+        return False, []
+    if details.get("applied") is False or details.get("action") == "discard":
+        return True, []
+    found: list[str] = []
+    saw_list = False
+    for key in ("changedFiles", "files", "fileChanges", "paths"):
+        vals = details.get(key)
+        if isinstance(vals, list):
+            saw_list = True
+            for v in vals:
+                p = v if isinstance(v, str) else (v.get("path") if isinstance(v, dict) else None)
+                if isinstance(p, str) and p and p not in found:
+                    found.append(p)
+        elif isinstance(vals, str) and vals:
+            saw_list = True
+            if vals not in found:
+                found.append(vals)
+    for key in ("path", "file", "filePath"):
+        v = details.get(key)
+        if isinstance(v, str) and v:
+            saw_list = True
+            if v not in found:
+                found.append(v)
+    return saw_list, found
 
-    Returns (authoritative, paths). When details.applied is False or an explicit list key
-    like changedFiles/files/paths is present (even if empty), authoritative=True prevents
-    falling back to input glob arguments.
+
+def _extract_paths_from_result(result: Any, *, is_resolve: bool = False) -> tuple[bool, list[str]]:
+    """Extract authoritative changed file paths from structured tool results (ast_edit / resolve).
+
+    Returns (authoritative, paths). When details.applied is False, action is discard, or an
+    explicit list key like changedFiles/files/paths is present (even if empty), authoritative=True
+    prevents falling back to input glob arguments.
     """
     if not isinstance(result, dict):
         return False, []
     details = result.get("details")
     if not isinstance(details, dict):
         return False, []
-    if details.get("applied") is False:
+    if details.get("applied") is False or details.get("action") == "discard":
         return True, []
-    found: list[str] = []
-    saw_list = False
-    for key in ("changedFiles", "files", "paths"):
-        vals = details.get(key)
-        if isinstance(vals, list):
-            saw_list = True
-            for v in vals:
-                if isinstance(v, str) and v and v not in found:
-                    found.append(v)
-    return saw_list, found
+
+    if is_resolve:
+        # Only consume applied preview results from `resolve`
+        action = details.get("action")
+        if action is not None and action != "apply":
+            return True, []
+        if action is None and details.get("applied") is not True:
+            return True, []
+        found: list[str] = []
+        nested = details.get("sourceResultDetails")
+        if isinstance(nested, dict):
+            _, n_paths = _collect_paths_from_details(nested)
+            for p in n_paths:
+                if p not in found:
+                    found.append(p)
+        _, top_paths = _collect_paths_from_details(details)
+        for p in top_paths:
+            if p not in found:
+                found.append(p)
+        return True, found
+
+    return _collect_paths_from_details(details)
 
 
 def extract_text_from_content(content: Any) -> str:
@@ -234,12 +274,18 @@ class OmpTelemetry:
             active = self.active_tools.pop(call_id, None)
             dur = (now - active.started_at) if active else 0.0
             is_error = bool(ev.get("isError"))
-            if not is_error and tool_name in FILE_MUTATING_TOOLS:
-                authoritative, result_paths = _extract_paths_from_result(ev.get("result"))
-                paths_to_add = result_paths if authoritative else (active.mutated_paths if active else [])
-                for p in paths_to_add:
-                    if p not in self.touched_files:
-                        self.touched_files.append(p)
+            if not is_error:
+                if tool_name in FILE_MUTATING_TOOLS:
+                    authoritative, result_paths = _extract_paths_from_result(ev.get("result"))
+                    paths_to_add = result_paths if authoritative else (active.mutated_paths if active else [])
+                    for p in paths_to_add:
+                        if p not in self.touched_files:
+                            self.touched_files.append(p)
+                elif tool_name == "resolve":
+                    _, result_paths = _extract_paths_from_result(ev.get("result"), is_resolve=True)
+                    for p in result_paths:
+                        if p not in self.touched_files:
+                            self.touched_files.append(p)
             status = "err" if is_error else "ok"
             label = f"tool_end {tool_name} ({status}, {dur:.1f}s)"
             self._record_event(elapsed, label)

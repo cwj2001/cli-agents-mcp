@@ -10,6 +10,7 @@ import re
 import shutil
 import signal
 import stat
+import tempfile
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -27,6 +28,11 @@ PROGRESS_CALLBACK_TIMEOUT_SEC = 2.0
 PROGRESS_QUEUE_MAXSIZE = 64
 READER_EOF_GRACE_SEC = 2.0
 TERMINAL_STATES = {"done", "failed", "stalled", "cancelled", "cost_limit"}
+JOB_ENV_VAR = "CLI_AGENTS_MCP_JOB_ID"
+STATE_ENV_VAR = "CLI_AGENTS_MCP_STATE_ID"
+OVERSIZED_PREFIX_BYTES = 256
+REPLAY_PREFILTER_BYTES = 64 * 1024
+REPLAY_HEADER_SCAN_BYTES = 1024
 
 JOB_ID_RE = re.compile(r"^[a-z]+-[0-9a-f]{6,32}$")
 SAFE_LOCK_KEY_RE = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -112,7 +118,10 @@ def binary_bin_dirs(binary_path: str) -> tuple[str, ...]:
     return tuple(dirs)
 
 
-def build_child_env(extra_bin_dirs: tuple[str, ...] = ()) -> dict[str, str]:
+def build_child_env(
+    extra_bin_dirs: tuple[str, ...] = (),
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, str]:
     """Preserve environment while prepending only absolute binary directories to PATH."""
     env = dict(os.environ)
     path_parts = env.get("PATH", "").split(os.pathsep) if env.get("PATH") else []
@@ -128,6 +137,8 @@ def build_child_env(extra_bin_dirs: tuple[str, ...] = ()) -> dict[str, str]:
             prepend.append(d)
     if prepend:
         env["PATH"] = os.pathsep.join([*prepend, *path_parts]) if path_parts else os.pathsep.join(prepend)
+    if extra_env:
+        env.update(extra_env)
     return env
 
 
@@ -140,6 +151,111 @@ def ensure_state_root(path: Path) -> Path:
         except OSError:
             pass
     return path
+
+
+def open_state_root_fd(path: Path) -> int:
+    """Ensure state root exists and return a pinned O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC fd."""
+    ensure_state_root(path)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    return os.open(path, flags)
+
+
+def create_private_subdir_at(parent_fd: int, name: str) -> int:
+    """Create/open a private 0700 subdir relative to parent_fd without ever following symlinks."""
+    try:
+        os.mkdir(name, 0o700, dir_fd=parent_fd)
+    except FileExistsError:
+        pass
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(name, flags, dir_fd=parent_fd)
+    except OSError as exc:
+        raise OSError(f"Refusing to open non-directory or symlink private subdir '{name}': {exc}") from exc
+    try:
+        os.fchmod(fd, 0o700)
+    except OSError:
+        pass
+    return fd
+
+
+def state_id_from_fd(fd: int | None) -> str | None:
+    """Return stable '<st_dev>:<st_ino>' identity for a pinned state root directory fd."""
+    if fd is None:
+        return None
+    try:
+        st = os.fstat(fd)
+        return f"{st.st_dev}:{st.st_ino}"
+    except OSError:
+        return None
+
+
+def create_private_temp_dir(prefix: str) -> tuple[Path, int]:
+    """Create an owner-only 0700 temp directory outside shared state roots and return (path, pinned_fd)."""
+    base_dir: str | None = None
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        try:
+            st = os.lstat(xdg)
+            if (
+                stat.S_ISDIR(st.st_mode)
+                and not stat.S_ISLNK(st.st_mode)
+                and st.st_uid == os.geteuid()
+                and (stat.S_IMODE(st.st_mode) & 0o077) == 0
+            ):
+                base_dir = xdg
+        except OSError:
+            base_dir = None
+
+    raw_dir = tempfile.mkdtemp(prefix=prefix, dir=base_dir)
+    path = Path(raw_dir)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except BaseException:
+        try:
+            os.rmdir(path)
+        except OSError:
+            pass
+        raise
+    try:
+        os.fchmod(fd, 0o700)
+    except OSError:
+        pass
+    return path, fd
+
+
+def cleanup_private_temp_dir(path: Path | None, fd: int | None, filenames: tuple[str, ...] = ()) -> None:
+    """Remove known files inside a pinned private temp dir, close its fd, and rmdir."""
+    if fd is not None:
+        for name in filenames:
+            try:
+                os.unlink(name, dir_fd=fd)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    if path is not None:
+        try:
+            os.rmdir(path)
+        except OSError:
+            pass
 
 
 def ensure_private_dir(path: Path) -> Path:
@@ -174,19 +290,25 @@ def resolve_job_dir(state_dir: Path, job_id: str, expected_prefix: str | None = 
 
 
 @contextmanager
-def open_job_dir_fd(state_dir: Path, job_id: str, expected_prefix: str | None = None) -> Iterator[int | None]:
-    """Open a validated job directory relative to state_dir without following symlinks (prevents TOCTOU)."""
+def open_job_dir_fd(
+    state_root: int | Path, job_id: str, expected_prefix: str | None = None
+) -> Iterator[int | None]:
+    """Open a validated job directory relative to a pinned state_root fd (or Path) without symlinks."""
     validate_job_id(job_id, expected_prefix)
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    root_fd: int | None = None
+    owned_root_fd: int | None = None
     job_fd: int | None = None
     try:
-        try:
-            root_fd = os.open(state_dir.resolve(), dir_flags)
-        except OSError:
-            yield None
-            return
+        if isinstance(state_root, int):
+            root_fd = state_root
+        else:
+            try:
+                owned_root_fd = os.open(state_root.resolve(), dir_flags | nofollow)
+            except OSError:
+                yield None
+                return
+            root_fd = owned_root_fd
         try:
             job_fd = os.open(job_id, dir_flags | nofollow, dir_fd=root_fd)
         except OSError:
@@ -199,9 +321,9 @@ def open_job_dir_fd(state_dir: Path, job_id: str, expected_prefix: str | None = 
                 os.close(job_fd)
             except OSError:
                 pass
-        if root_fd is not None:
+        if owned_root_fd is not None:
             try:
-                os.close(root_fd)
+                os.close(owned_root_fd)
             except OSError:
                 pass
 
@@ -242,6 +364,71 @@ def read_artifact_text(dir_fd: int, filename: str) -> str:
             return f.read()
     except OSError:
         return ""
+
+
+def iter_matching_jsonl_fd(
+    fd: int,
+    needles: tuple[bytes, ...],
+    *,
+    max_line_bytes: int = DEFAULT_STREAM_LIMIT,
+) -> Iterator[dict[str, Any]]:
+    """Stream matching JSONL records from an open regular file fd in bounded memory.
+
+    Lines exceeding REPLAY_PREFILTER_BYTES whose prefix lacks all needles (e.g. huge tool outputs)
+    are discarded in O(1) memory without ever buffering or JSON-decoding them.
+    """
+    buf = bytearray()
+    skipping = False
+    try:
+        with os.fdopen(fd, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                start = 0
+                while True:
+                    nl = chunk.find(b"\n", start)
+                    if nl == -1:
+                        rem = chunk[start:]
+                        if not skipping:
+                            if len(buf) + len(rem) > max_line_bytes:
+                                skipping = True
+                                buf.clear()
+                            else:
+                                buf.extend(rem)
+                                if len(buf) >= REPLAY_PREFILTER_BYTES and not any(
+                                    n in buf[:REPLAY_HEADER_SCAN_BYTES] for n in needles
+                                ):
+                                    skipping = True
+                                    buf.clear()
+                        break
+                    part = chunk[start:nl]
+                    start = nl + 1
+                    if skipping:
+                        skipping = False
+                        buf.clear()
+                        continue
+                    if len(buf) + len(part) > max_line_bytes:
+                        buf.clear()
+                        continue
+                    buf.extend(part)
+                    if any(n in buf for n in needles):
+                        try:
+                            obj = json.loads(buf.decode("utf-8", errors="replace"))
+                            if isinstance(obj, dict):
+                                yield obj
+                        except json.JSONDecodeError:
+                            pass
+                    buf.clear()
+        if buf and not skipping and any(n in buf for n in needles):
+            try:
+                obj = json.loads(buf.decode("utf-8", errors="replace"))
+                if isinstance(obj, dict):
+                    yield obj
+            except json.JSONDecodeError:
+                pass
+    except OSError:
+        return
 
 
 def open_artifact_append(dir_fd: int, filename: str) -> IO[bytes] | None:
@@ -313,11 +500,22 @@ def atomic_write_artifact_json(dir_fd: int, filename: str, data: dict[str, Any])
 
 
 class CrossProcessReservation:
-    """Non-blocking cross-process flock reservation keyed by session/thread ID (auto-released on crash)."""
+    """Non-blocking cross-process flock reservation pinned via O_NOFOLLOW dir_fd (auto-released on crash)."""
 
-    def __init__(self, state_dir: Path) -> None:
-        self._locks_dir = ensure_private_dir(state_dir / ".locks")
+    def __init__(self, state_root: int | Path) -> None:
         self._fds: dict[str, int] = {}
+        self._locks_fd: int | None = None
+        if isinstance(state_root, int):
+            self._locks_fd = create_private_subdir_at(state_root, ".locks")
+        else:
+            root_fd = open_state_root_fd(state_root)
+            try:
+                self._locks_fd = create_private_subdir_at(root_fd, ".locks")
+            finally:
+                try:
+                    os.close(root_fd)
+                except OSError:
+                    pass
 
     def _lock_filename(self, key: str) -> str:
         safe = SAFE_LOCK_KEY_RE.sub("_", key)[:120]
@@ -326,16 +524,24 @@ class CrossProcessReservation:
     def try_acquire(self, key: str) -> bool:
         if not key:
             return True
-        if key in self._fds:
+        if key in self._fds or self._locks_fd is None:
             return False
-        ensure_private_dir(self._locks_dir)
-        lock_path = self._locks_dir / self._lock_filename(key)
-        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        flags = (
+            os.O_RDWR
+            | os.O_CREAT
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
         try:
-            fd = os.open(lock_path, flags, 0o600)
+            fd = os.open(self._lock_filename(key), flags, 0o600, dir_fd=self._locks_fd)
         except OSError:
             return False
         try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                os.close(fd)
+                return False
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             os.close(fd)
@@ -363,9 +569,28 @@ class CrossProcessReservation:
         for key in list(self._fds):
             self.release(key)
 
+    def close(self) -> None:
+        self.release_all()
+        if self._locks_fd is not None:
+            try:
+                os.close(self._locks_fd)
+            except OSError:
+                pass
+            self._locks_fd = None
 
-def _read_linux_proc_stat(pid: int) -> tuple[int, int] | None:
-    """Return (pgrp, starttime_ticks) from /proc/<pid>/stat on Linux, or None if unavailable."""
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def has_linux_proc() -> bool:
+    return Path("/proc").is_dir()
+
+
+def _read_linux_proc_stat(pid: int) -> tuple[str, int, int] | None:
+    """Return (state, pgrp, starttime_ticks) from /proc/<pid>/stat on Linux, or None if unavailable."""
     try:
         raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
     except OSError:
@@ -378,16 +603,38 @@ def _read_linux_proc_stat(pid: int) -> tuple[int, int] | None:
     if len(fields) <= 19:
         return None
     try:
-        return int(fields[2]), int(fields[19])
+        return fields[0], int(fields[2]), int(fields[19])
     except ValueError:
         return None
+
+
+def _proc_has_job_marker(pid: int, job_id: str, state_id: str | None = None) -> bool:
+    """Return True iff Linux /proc/<pid>/environ matches exact job_id (and state_id when supplied)."""
+    if not job_id:
+        return False
+    job_needle = f"{JOB_ENV_VAR}={job_id}".encode("ascii", errors="ignore")
+    state_needle = (
+        f"{STATE_ENV_VAR}={state_id}".encode("ascii", errors="ignore") if state_id else None
+    )
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return False
+    entries = raw.split(b"\x00")
+    if job_needle not in entries:
+        return False
+    if state_needle is not None and state_needle not in entries:
+        return False
+    return True
 
 
 def get_proc_start_time(pid: int | None) -> int | None:
     if not pid or pid <= 0:
         return None
     info = _read_linux_proc_stat(pid)
-    return info[1] if info is not None else None
+    if info is None or info[0] in ("Z", "X"):
+        return None
+    return info[2]
 
 
 def is_pid_alive(pid: int | None) -> bool:
@@ -403,32 +650,37 @@ def is_pid_alive(pid: int | None) -> bool:
 
 
 def is_same_process(pid: int | None, expected_start_time: int | None) -> bool:
-    """Verify pid is alive AND (when recorded on Linux) still has the exact same start time."""
+    """Verify pid is alive (non-zombie) AND matches expected_start_time when recorded on Linux."""
     if not is_pid_alive(pid):
         return False
-    if expected_start_time is None:
+    if has_linux_proc():
+        info = _read_linux_proc_stat(int(pid))  # type: ignore[arg-type]
+        if info is None or info[0] in ("Z", "X"):
+            return False
+        if expected_start_time is not None and info[2] != expected_start_time:
+            return False
         return True
-    actual = get_proc_start_time(pid)
-    if actual is None:
-        return False
-    return actual == expected_start_time
+    return True
 
 
-def find_verified_group_pids(pgid: int, leader_start_time: int | None) -> list[int]:
-    """Return PIDs belonging to pgid that match the recorded job launch identity (prevents PID reuse kills)."""
-    if pgid <= 0 or not is_pgid_alive(pgid):
+def find_verified_group_pids(
+    pgid: int,
+    leader_start_time: int | None,
+    *,
+    job_id: str,
+    state_id: str | None = None,
+) -> list[int]:
+    """Return live non-zombie PIDs in pgid proven via Linux /proc start time + env launch provenance."""
+    if pgid <= 0 or not job_id or not is_pgid_alive(pgid):
         return []
     proc_root = Path("/proc")
-    if not proc_root.is_dir():
-        return [pgid] if is_pid_alive(pgid) else []
-
-    if leader_start_time is None:
-        # Without recorded start time we refuse to guess on reused PIDs
+    if not proc_root.is_dir() or leader_start_time is None:
+        # Without /proc + recorded start time we refuse to guess on unverifiable groups
         return []
 
-    # If a process currently exists with pid == pgid and a DIFFERENT start time, pgid was reused!
+    # If a non-zombie process exists with pid == pgid and a DIFFERENT start time, pgid was reused
     leader_stat = _read_linux_proc_stat(pgid)
-    if leader_stat is not None and leader_stat[1] != leader_start_time:
+    if leader_stat is not None and leader_stat[0] not in ("Z", "X") and leader_stat[2] != leader_start_time:
         return []
 
     matched: list[int] = []
@@ -441,17 +693,56 @@ def find_verified_group_pids(pgid: int, leader_start_time: int | None) -> list[i
             info = _read_linux_proc_stat(pid)
             if info is None:
                 continue
-            pgrp, start_ticks = info
-            if pgrp != pgid:
+            proc_state, pgrp, start_ticks = info
+            if proc_state in ("Z", "X") or pgrp != pgid:
                 continue
             if pid == pgid:
-                if start_ticks == leader_start_time:
-                    matched.append(pid)
-            elif start_ticks >= leader_start_time:
+                if start_ticks != leader_start_time:
+                    continue
+            elif start_ticks < leader_start_time:
+                continue
+            # Trusted launch provenance: process MUST carry our exact job_id + state_root inode marker
+            if _proc_has_job_marker(pid, job_id, state_id=state_id):
                 matched.append(pid)
     except OSError:
         return []
     return matched
+
+
+def is_unverified_legacy_group_live(
+    pgid: int,
+    leader_start_time: int | None,
+    launch_provenance: str | None,
+) -> bool:
+    """Return True when a live process group cannot be provenance-verified (legacy upgrade or non-Linux).
+
+    Used to block conflicting resume() without authorizing automatic termination signals.
+    """
+    if pgid <= 0 or not is_pgid_alive(pgid):
+        return False
+    if not has_linux_proc():
+        return True
+    if launch_provenance == "env" and leader_start_time is not None:
+        # Modern tagged job on Linux: if find_verified_group_pids found nothing, our job is truly gone.
+        return False
+    # Legacy record without env provenance: check whether leader PID was definitely reused
+    if leader_start_time is not None:
+        leader_stat = _read_linux_proc_stat(pgid)
+        if leader_stat is not None and leader_stat[0] not in ("Z", "X") and leader_stat[2] != leader_start_time:
+            return False
+    # Check at least one non-zombie member still exists in pgid
+    proc_root = Path("/proc")
+    try:
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            info = _read_linux_proc_stat(int(entry.name))
+            if info is not None and info[0] not in ("Z", "X") and info[1] == pgid:
+                if leader_start_time is None or info[2] >= leader_start_time:
+                    return True
+    except OSError:
+        return True
+    return False
 
 
 def is_pgid_alive(pgid: int) -> bool:
@@ -480,12 +771,20 @@ async def terminate_verified_orphan_group(
     pgid: int,
     leader_start_time: int | None,
     *,
+    job_id: str,
+    state_id: str | None = None,
     grace_sec: float = 5.0,
-) -> bool:
-    """Terminate only PIDs verified to belong to the original job's process group (never kills reused PIDs)."""
-    pids = find_verified_group_pids(pgid, leader_start_time)
+) -> tuple[str, list[int]]:
+    """Terminate only PIDs proven to belong to job_id's process group.
+
+    Returns (outcome, remaining_pids) where outcome is:
+      - "already_exited": no verified live members existed
+      - "terminated": all verified live members exited
+      - "still_alive": verified live members survived past SIGKILL (e.g. PermissionError / D-state)
+    """
+    pids = find_verified_group_pids(pgid, leader_start_time, job_id=job_id, state_id=state_id)
     if not pids:
-        return False
+        return "already_exited", []
 
     for pid in pids:
         try:
@@ -495,12 +794,12 @@ async def terminate_verified_orphan_group(
 
     deadline = time.monotonic() + max(0.0, grace_sec)
     while time.monotonic() < deadline:
-        remaining = find_verified_group_pids(pgid, leader_start_time)
+        remaining = find_verified_group_pids(pgid, leader_start_time, job_id=job_id, state_id=state_id)
         if not remaining:
-            return True
+            return "terminated", []
         await asyncio.sleep(min(0.1, max(0.01, deadline - time.monotonic())))
 
-    remaining = find_verified_group_pids(pgid, leader_start_time)
+    remaining = find_verified_group_pids(pgid, leader_start_time, job_id=job_id, state_id=state_id)
     for pid in remaining:
         try:
             os.kill(pid, signal.SIGKILL)
@@ -509,10 +808,15 @@ async def terminate_verified_orphan_group(
 
     kill_deadline = time.monotonic() + 2.0
     while time.monotonic() < kill_deadline:
-        if not find_verified_group_pids(pgid, leader_start_time):
-            break
+        remaining = find_verified_group_pids(pgid, leader_start_time, job_id=job_id, state_id=state_id)
+        if not remaining:
+            return "terminated", []
         await asyncio.sleep(0.05)
-    return True
+
+    remaining = find_verified_group_pids(pgid, leader_start_time, job_id=job_id, state_id=state_id)
+    if not remaining:
+        return "terminated", []
+    return "still_alive", remaining
 
 
 async def wait_for_leader_exit(
@@ -553,7 +857,7 @@ async def iter_stream_lines(
     *,
     raw_file: IO[bytes] | None = None,
     on_activity: Callable[[], None] | None = None,
-    on_oversized_line: Callable[[], None] | None = None,
+    on_oversized_line: Callable[[bytes], None] | None = None,
     on_write_error: Callable[[OSError], None] | None = None,
     max_line_bytes: int = DEFAULT_STREAM_LIMIT,
     split_cr: bool = False,
@@ -584,10 +888,13 @@ async def iter_stream_lines(
                 rem = data[start:]
                 if not overflow:
                     if len(buf) + len(rem) > max_line_bytes:
+                        prefix = bytes(buf[:OVERSIZED_PREFIX_BYTES])
+                        if len(prefix) < OVERSIZED_PREFIX_BYTES:
+                            prefix += rem[: OVERSIZED_PREFIX_BYTES - len(prefix)]
                         overflow = True
                         buf.clear()
                         if on_oversized_line is not None:
-                            on_oversized_line()
+                            on_oversized_line(prefix)
                     else:
                         buf.extend(rem)
                 break
@@ -598,9 +905,12 @@ async def iter_stream_lines(
                 buf.clear()
                 continue
             if len(buf) + len(part) > max_line_bytes:
+                prefix = bytes(buf[:OVERSIZED_PREFIX_BYTES])
+                if len(prefix) < OVERSIZED_PREFIX_BYTES:
+                    prefix += part[: OVERSIZED_PREFIX_BYTES - len(prefix)]
                 buf.clear()
                 if on_oversized_line is not None:
-                    on_oversized_line()
+                    on_oversized_line(prefix)
                 continue
             buf.extend(part)
             yield bytes(buf)
