@@ -368,6 +368,9 @@ def verify_artifact_path_matches_fd(
     return verify_path_matches_ident(stat_regular_ident_at(dir_fd, filename), advertised_path)
 
 
+OVERSIZED_TAIL_WINDOW_BYTES = 512
+
+
 def iter_matching_jsonl_file(
     fobj: IO[bytes],
     needles: tuple[bytes, ...],
@@ -376,14 +379,18 @@ def iter_matching_jsonl_file(
     exclude_header_needles: tuple[bytes, ...] = (),
     header_filter: Callable[[bytes], bool] | None = None,
     oversized_match_needles: tuple[bytes, ...] = (),
+    oversized_exclude_tail_needles: tuple[bytes, ...] = (),
     on_oversized_match: Callable[[bytes], None] | None = None,
+    on_read_error: Callable[[OSError], None] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Stream matching JSONL records from an owned binary file object in bounded memory.
 
     Takes ownership of closing fobj via `with fobj:`. Lines exceeding REPLAY_PREFILTER_BYTES
     whose header fails matching are discarded in O(1) memory. Matching lines exceeding
     max_line_bytes invoke on_oversized_match(prefix) (if oversized_match_needles is supplied,
-    only when at least one needle appears anywhere in the skipped line via O(1) tail-overlap scan).
+    only when at least one needle appears anywhere in the skipped line and its trailing 512-byte
+    tail_window does not match oversized_exclude_tail_needles). Any OSError during reads invokes
+    on_read_error(exc) so callers never treat an aborted partial replay as authoritative.
     """
     buf = bytearray()
     skipping = False
@@ -392,6 +399,7 @@ def iter_matching_jsonl_file(
     skip_matched = False
     skip_prefix = b""
     skip_tail = b""
+    skip_end_tail = b""
     tail_overlap = max((len(n) - 1 for n in oversized_match_needles), default=0)
 
     def _header_matches(header: bytes) -> bool:
@@ -401,6 +409,11 @@ def iter_matching_jsonl_file(
 
     def _scan_for_oversized_needle(data: bytes) -> bool:
         return any(n in data for n in oversized_match_needles)
+
+    def _tail_excluded(tail: bytes) -> bool:
+        return bool(oversized_exclude_tail_needles) and any(
+            ex in tail for ex in oversized_exclude_tail_needles
+        )
 
     try:
         with fobj:
@@ -414,13 +427,16 @@ def iter_matching_jsonl_file(
                     if nl == -1:
                         rem = chunk[start:]
                         if skipping:
-                            if skip_scanning and not skip_matched:
-                                window = skip_tail + rem
-                                if _scan_for_oversized_needle(window):
-                                    skip_matched = True
-                                    skip_tail = b""
-                                elif tail_overlap > 0:
-                                    skip_tail = window[-tail_overlap:]
+                            if skip_scanning:
+                                if not skip_matched:
+                                    window = skip_tail + rem
+                                    if _scan_for_oversized_needle(window):
+                                        skip_matched = True
+                                        skip_tail = b""
+                                    elif tail_overlap > 0:
+                                        skip_tail = window[-tail_overlap:]
+                                if oversized_exclude_tail_needles:
+                                    skip_end_tail = (skip_end_tail + rem)[-OVERSIZED_TAIL_WINDOW_BYTES:]
                         else:
                             if len(buf) + len(rem) > max_line_bytes:
                                 prefix = bytes(buf[:REPLAY_HEADER_SCAN_BYTES])
@@ -439,6 +455,10 @@ def iter_matching_jsonl_file(
                                         elif tail_overlap > 0:
                                             combined_tail = buf_tail + rem
                                             skip_tail = combined_tail[-tail_overlap:]
+                                        if oversized_exclude_tail_needles:
+                                            skip_end_tail = (
+                                                bytes(buf[-OVERSIZED_TAIL_WINDOW_BYTES:]) + rem
+                                            )[-OVERSIZED_TAIL_WINDOW_BYTES:]
                                     else:
                                         on_oversized_match(prefix)
                                 skipping = True
@@ -459,13 +479,23 @@ def iter_matching_jsonl_file(
                         if skip_scanning:
                             if not skip_matched and _scan_for_oversized_needle(skip_tail + part):
                                 skip_matched = True
-                            if skip_matched and on_oversized_match is not None:
+                            final_tail = (
+                                (skip_end_tail + part)[-OVERSIZED_TAIL_WINDOW_BYTES:]
+                                if oversized_exclude_tail_needles
+                                else b""
+                            )
+                            if (
+                                skip_matched
+                                and not _tail_excluded(final_tail)
+                                and on_oversized_match is not None
+                            ):
                                 on_oversized_match(skip_prefix)
                         skipping = False
                         skip_scanning = False
                         skip_matched = False
                         skip_prefix = b""
                         skip_tail = b""
+                        skip_end_tail = b""
                         header_checked = False
                         buf.clear()
                         continue
@@ -476,9 +506,17 @@ def iter_matching_jsonl_file(
                         if on_oversized_match is not None and _header_matches(prefix):
                             if oversized_match_needles:
                                 buf_tail = bytes(buf[-tail_overlap:]) if tail_overlap > 0 else b""
-                                if _scan_for_oversized_needle(bytes(buf)) or _scan_for_oversized_needle(
-                                    buf_tail + part
-                                ):
+                                final_tail = (
+                                    (bytes(buf[-OVERSIZED_TAIL_WINDOW_BYTES:]) + part)[
+                                        -OVERSIZED_TAIL_WINDOW_BYTES:
+                                    ]
+                                    if oversized_exclude_tail_needles
+                                    else b""
+                                )
+                                if (
+                                    _scan_for_oversized_needle(bytes(buf))
+                                    or _scan_for_oversized_needle(buf_tail + part)
+                                ) and not _tail_excluded(final_tail):
                                     on_oversized_match(prefix)
                             else:
                                 on_oversized_match(prefix)
@@ -495,7 +533,13 @@ def iter_matching_jsonl_file(
                             pass
                     buf.clear()
                     header_checked = False
-            if skipping and skip_scanning and skip_matched and on_oversized_match is not None:
+            if (
+                skipping
+                and skip_scanning
+                and skip_matched
+                and not _tail_excluded(skip_end_tail)
+                and on_oversized_match is not None
+            ):
                 on_oversized_match(skip_prefix)
             elif buf and not skipping and any(n in buf for n in needles):
                 try:
@@ -504,7 +548,9 @@ def iter_matching_jsonl_file(
                         yield obj
                 except (json.JSONDecodeError, ValueError, RecursionError):
                     pass
-    except OSError:
+    except OSError as exc:
+        if on_read_error is not None:
+            on_read_error(exc)
         return
 
 
@@ -516,7 +562,9 @@ def iter_matching_jsonl_fd(
     exclude_header_needles: tuple[bytes, ...] = (),
     header_filter: Callable[[bytes], bool] | None = None,
     oversized_match_needles: tuple[bytes, ...] = (),
+    oversized_exclude_tail_needles: tuple[bytes, ...] = (),
     on_oversized_match: Callable[[bytes], None] | None = None,
+    on_read_error: Callable[[OSError], None] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Transfer fd ownership into a file object and stream matching JSONL records."""
     try:
@@ -534,7 +582,9 @@ def iter_matching_jsonl_fd(
         exclude_header_needles=exclude_header_needles,
         header_filter=header_filter,
         oversized_match_needles=oversized_match_needles,
+        oversized_exclude_tail_needles=oversized_exclude_tail_needles,
         on_oversized_match=on_oversized_match,
+        on_read_error=on_read_error,
     )
 
 
@@ -736,8 +786,8 @@ def _pidfd_matches_pid(pidfd: int, pid: int) -> bool:
     return False
 
 
-def _read_linux_proc_stat(pid: int) -> tuple[str, int, int] | None:
-    """Return (state, pgrp, starttime_ticks) from /proc/<pid>/stat on Linux, or None if unavailable."""
+def _read_linux_proc_stat(pid: int) -> tuple[str, int, int, int] | None:
+    """Return (state, ppid, pgrp, starttime_ticks) from /proc/<pid>/stat on Linux, or None if unavailable."""
     try:
         raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
     except OSError:
@@ -746,11 +796,11 @@ def _read_linux_proc_stat(pid: int) -> tuple[str, int, int] | None:
     if rparen == -1:
         return None
     fields = raw[rparen + 2 :].split()
-    # After ')': fields[0]=state (field 3), fields[2]=pgrp (field 5), fields[19]=starttime (field 22)
+    # After ')': fields[0]=state (field 3), fields[1]=ppid (field 4), fields[2]=pgrp (field 5), fields[19]=starttime (field 22)
     if len(fields) <= 19:
         return None
     try:
-        return fields[0], int(fields[2]), int(fields[19])
+        return fields[0], int(fields[1]), int(fields[2]), int(fields[19])
     except ValueError:
         return None
 
@@ -781,7 +831,7 @@ def get_proc_start_time(pid: int | None) -> int | None:
     info = _read_linux_proc_stat(pid)
     if info is None or info[0] in ("Z", "X"):
         return None
-    return info[2]
+    return info[3]
 
 
 def is_pid_alive(pid: int | None) -> bool:
@@ -804,7 +854,7 @@ def is_same_process(pid: int | None, expected_start_time: int | None) -> bool:
         info = _read_linux_proc_stat(int(pid))  # type: ignore[arg-type]
         if info is None or info[0] in ("Z", "X"):
             return False
-        if expected_start_time is not None and info[2] != expected_start_time:
+        if expected_start_time is not None and info[3] != expected_start_time:
             return False
         return True
     return True
@@ -827,7 +877,7 @@ def find_verified_group_pids(
 
     # If a non-zombie process exists with pid == pgid and a DIFFERENT start time, pgid was reused
     leader_stat = _read_linux_proc_stat(pgid)
-    if leader_stat is not None and leader_stat[0] not in ("Z", "X") and leader_stat[2] != leader_start_time:
+    if leader_stat is not None and leader_stat[0] not in ("Z", "X") and leader_stat[3] != leader_start_time:
         return []
 
     matched: list[int] = []
@@ -840,7 +890,7 @@ def find_verified_group_pids(
             info = _read_linux_proc_stat(pid)
             if info is None:
                 continue
-            proc_state, pgrp, start_ticks = info
+            proc_state, _, pgrp, start_ticks = info
             if proc_state in ("Z", "X") or pgrp != pgid:
                 continue
             if pid == pgid:
@@ -865,7 +915,7 @@ def find_live_group_pids(pgid: int, leader_start_time: int | None = None) -> lis
         return []
     if leader_start_time is not None:
         leader_stat = _read_linux_proc_stat(pgid)
-        if leader_stat is not None and leader_stat[0] not in ("Z", "X") and leader_stat[2] != leader_start_time:
+        if leader_stat is not None and leader_stat[0] not in ("Z", "X") and leader_stat[3] != leader_start_time:
             return []
     matched: list[int] = []
     try:
@@ -877,7 +927,7 @@ def find_live_group_pids(pgid: int, leader_start_time: int | None = None) -> lis
             info = _read_linux_proc_stat(pid)
             if info is None:
                 continue
-            proc_state, pgrp, start_ticks = info
+            proc_state, _, pgrp, start_ticks = info
             if proc_state in ("Z", "X") or pgrp != pgid:
                 continue
             if leader_start_time is not None:
@@ -903,7 +953,7 @@ def has_live_group_members(pgid: int) -> bool:
             if not entry.name.isdigit():
                 continue
             info = _read_linux_proc_stat(int(entry.name))
-            if info is not None and info[0] not in ("Z", "X") and info[1] == pgid:
+            if info is not None and info[0] not in ("Z", "X") and info[2] == pgid:
                 return True
     except OSError:
         return True
@@ -978,7 +1028,7 @@ def _open_verified_job_pidfds(
                 if (
                     info2 is not None
                     and info2[0] not in ("Z", "X")
-                    and info2[2] == info1[2]
+                    and info2[3] == info1[3]
                     and _proc_has_job_marker(pid, job_id, state_id=state_id)
                     and _pidfd_matches_pid(pidfd, pid)
                 ):
@@ -1104,7 +1154,7 @@ def _open_verified_group_pidfds(
         return [], False
 
     leader_stat = _read_linux_proc_stat(pgid)
-    if leader_stat is not None and leader_stat[0] not in ("Z", "X") and leader_stat[2] != leader_start_time:
+    if leader_stat is not None and leader_stat[0] not in ("Z", "X") and leader_stat[3] != leader_start_time:
         return [], True
 
     proc_root = Path("/proc")
@@ -1118,7 +1168,7 @@ def _open_verified_group_pidfds(
             info1 = _read_linux_proc_stat(pid)
             if info1 is None:
                 continue
-            proc_state1, pgrp1, start_ticks1 = info1
+            proc_state1, _, pgrp1, start_ticks1 = info1
             if proc_state1 in ("Z", "X") or pgrp1 != pgid:
                 continue
             if pid == pgid:
@@ -1145,8 +1195,8 @@ def _open_verified_group_pidfds(
                 if (
                     info2 is not None
                     and info2[0] not in ("Z", "X")
-                    and info2[1] == pgid
-                    and info2[2] == start_ticks1
+                    and info2[2] == pgid
+                    and info2[3] == start_ticks1
                     and _proc_has_job_marker(pid, job_id, state_id=state_id)
                     and _pidfd_matches_pid(pidfd, pid)
                 ):
@@ -1193,7 +1243,7 @@ def is_unverified_legacy_group_live(
         return True
     if leader_start_time is not None:
         leader_stat = _read_linux_proc_stat(pgid)
-        if leader_stat is not None and leader_stat[0] not in ("Z", "X") and leader_stat[2] != leader_start_time:
+        if leader_stat is not None and leader_stat[0] not in ("Z", "X") and leader_stat[3] != leader_start_time:
             return False
     proc_root = Path("/proc")
     try:
@@ -1202,13 +1252,13 @@ def is_unverified_legacy_group_live(
                 continue
             pid = int(entry.name)
             info = _read_linux_proc_stat(pid)
-            if info is not None and info[0] not in ("Z", "X") and info[1] == pgid:
+            if info is not None and info[0] not in ("Z", "X") and info[2] == pgid:
                 if leader_start_time is None:
                     return True
                 if pid == pgid:
-                    if info[2] == leader_start_time:
+                    if info[3] == leader_start_time:
                         return True
-                elif info[2] >= leader_start_time:
+                elif info[3] >= leader_start_time:
                     return True
     except OSError:
         return True
@@ -1483,16 +1533,27 @@ def _open_verified_single_pidfd(
     leader_start_time: int | None = None,
     job_id: str | None = None,
     state_id: str | None = None,
+    allow_direct_child: bool = False,
 ) -> tuple[int | None, bool]:
-    """Open a pidfd for a single PID only after verifying /proc stat, env provenance, and fdinfo."""
-    if pid <= 0 or not has_linux_proc() or (leader_start_time is None and job_id is None):
+    """Open a pidfd for a single PID only after verifying /proc stat, env or direct-child ppid, and fdinfo."""
+    if pid <= 0 or not has_linux_proc():
         return None, True
+    if not allow_direct_child and leader_start_time is None and job_id is None:
+        return None, True
+    my_pid = os.getpid()
+
+    def _matches(info: tuple[str, int, int, int]) -> bool:
+        proc_state, ppid, _, start_ticks = info
+        if proc_state in ("Z", "X"):
+            return False
+        if leader_start_time is not None and start_ticks != leader_start_time:
+            return False
+        env_ok = job_id is not None and _proc_has_job_marker(pid, job_id, state_id=state_id)
+        direct_child_ok = allow_direct_child and ppid == my_pid
+        return env_ok or direct_child_ok
+
     info1 = _read_linux_proc_stat(pid)
-    if info1 is None or info1[0] in ("Z", "X"):
-        return None, True
-    if leader_start_time is not None and info1[2] != leader_start_time:
-        return None, True
-    if job_id is not None and not _proc_has_job_marker(pid, job_id, state_id=state_id):
+    if info1 is None or not _matches(info1):
         return None, True
     try:
         pidfd = os.pidfd_open(pid, 0)
@@ -1505,10 +1566,8 @@ def _open_verified_single_pidfd(
         info2 = _read_linux_proc_stat(pid)
         if (
             info2 is not None
-            and info2[0] not in ("Z", "X")
-            and info2[2] == info1[2]
-            and (leader_start_time is None or info2[2] == leader_start_time)
-            and (job_id is None or _proc_has_job_marker(pid, job_id, state_id=state_id))
+            and info2[3] == info1[3]
+            and _matches(info2)
             and _pidfd_matches_pid(pidfd, pid)
         ):
             verified = True
@@ -1527,33 +1586,28 @@ def _signal_verified_owned_fallback(
     *,
     proc: asyncio.subprocess.Process,
     leader_start_time: int | None = None,
-    job_id: str | None = None,
-    state_id: str | None = None,
 ) -> None:
-    """Fallback for an owned live child when pidfd syscalls are unavailable (ENOSYS/EPERM/non-Linux)."""
+    """Safe pidfd-unavailable fallback ONLY for an unreaped direct child leader (never scans /proc for os.kill)."""
+    _ = pgid
     if proc.returncode is not None:
         return
     if has_linux_proc():
-        pids: list[int] = []
-        if job_id is not None and leader_start_time is not None:
-            pids = find_verified_group_pids(pgid, leader_start_time, job_id=job_id, state_id=state_id)
-        elif job_id is not None:
-            pids = find_verified_job_pids(job_id, state_id=state_id)
-        if proc.pid not in pids and (leader_start_time is not None or job_id is not None):
-            info = _read_linux_proc_stat(proc.pid)
-            if (
-                info is not None
-                and info[0] not in ("Z", "X")
-                and (leader_start_time is None or info[2] == leader_start_time)
-                and (job_id is None or _proc_has_job_marker(proc.pid, job_id, state_id=state_id))
-            ):
-                pids.append(proc.pid)
-        for pid in pids:
-            try:
-                os.kill(pid, sig)
-            except OSError:
-                pass
+        info = _read_linux_proc_stat(proc.pid)
+        if (
+            info is None
+            or info[0] in ("Z", "X")
+            or info[1] != os.getpid()
+            or (leader_start_time is not None and info[3] != leader_start_time)
+        ):
+            return
+    if proc.returncode is not None:
         return
+    if proc.pid > 0:
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except OSError:
+            pass
     try:
         if sig == signal.SIGKILL:
             proc.kill()
@@ -1572,9 +1626,10 @@ def _signal_live_proc_and_group(
     job_id: str | None = None,
     state_id: str | None = None,
 ) -> None:
-    """Deliver sig via verified pidfd_send_signal, with verified owned-child fallback if pidfd is unavailable."""
+    """Deliver sig via verified pidfd_send_signal, with safe unreaped direct-child fallback if pidfd is unavailable."""
     pidfd_unavailable = False
-    if _has_pidfd_support() and (job_id is not None or leader_start_time is not None):
+    has_live_owned_proc = proc is not None and proc.returncode is None
+    if _has_pidfd_support() and (job_id is not None or leader_start_time is not None or has_live_owned_proc):
         signalled_pids: set[int] = set()
         if job_id is not None and leader_start_time is not None:
             pairs, ok = _open_verified_group_pidfds(
@@ -1613,6 +1668,7 @@ def _signal_live_proc_and_group(
                 leader_start_time=leader_start_time,
                 job_id=job_id,
                 state_id=state_id,
+                allow_direct_child=True,
             )
             if not lfd_ok:
                 pidfd_unavailable = True
@@ -1638,8 +1694,6 @@ def _signal_live_proc_and_group(
             sig,
             proc=proc,
             leader_start_time=leader_start_time,
-            job_id=job_id,
-            state_id=state_id,
         )
 
 

@@ -226,6 +226,44 @@ elif "MODE=CONTENT_BEFORE_ROLE_OVERSIZED" in prompt:
     sys.stdout.flush()
     emit({{"type": "turn_end"}})
     sys.exit(0)
+elif "MODE=CONTENT_BEFORE_ROLE_AFTER_EARLY" in prompt:
+    emit({{
+        "type": "message_end",
+        "message": {{"role": "assistant", "content": [{{"type": "text", "text": "EARLY_PROGRESS"}}]}},
+    }})
+    payload = "CONTENT_FIRST_LATER_" + ("K" * 3500)
+    line = '{{"type":"message_end","message":{{"content":[{{"type":"text","text":"' + payload + '"}}],"role":"assistant"}}}}\\n'
+    sys.stdout.write(line)
+    sys.stdout.flush()
+    emit({{"type": "turn_end"}})
+    sys.exit(0)
+elif "MODE=EXEC_ENV_STRIPPED" in prompt:
+    # Direct child replaces itself via exec with sanitized environment (strips CLI_AGENTS_MCP_JOB_ID!)
+    os.execvpe(
+        sys.executable,
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        {{"PATH": os.environ.get("PATH", "/usr/bin:/bin")}},
+    )
+elif "MODE=NONZERO_OVERSIZED_RECOVERABLE" in prompt:
+    emit({{
+        "type": "message_end",
+        "message": {{"role": "assistant", "content": [{{"type": "text", "text": "EARLY_PROGRESS"}}]}},
+    }})
+    emit({{
+        "type": "message_end",
+        "message": {{"role": "assistant", "content": [{{"type": "text", "text": "OMP_NZ_REC:" + ("R" * 3500)}}]}},
+    }})
+    sys.exit(2)
+elif "MODE=NONZERO_OVERSIZED_UNRECOVERABLE" in prompt:
+    emit({{
+        "type": "message_end",
+        "message": {{"role": "assistant", "content": [{{"type": "text", "text": "EARLY_PROGRESS"}}]}},
+    }})
+    emit({{
+        "type": "message_end",
+        "message": {{"role": "assistant", "content": [{{"type": "text", "text": "OMP_NZ_TOO_BIG:" + ("U" * 10000)}}]}},
+    }})
+    sys.exit(2)
 elif "MODE=COST_LIMIT" in prompt:
     sys.exit(3)
 elif "MODE=FAIL" in prompt:
@@ -1283,7 +1321,7 @@ async def test_round5_consolidation_lifecycle_replay_watchdog_and_pinning(
     res_cancelled = omp_manager_mod._recover_text_from_omp_events_worker(
         mgr._root_ref(), j_surr["job_id"], [True]
     )
-    assert res_cancelled == ("", False, False)
+    assert res_cancelled == ("", False, False, False)
     assert opened_in_worker is False
     monkeypatch.undo()
 
@@ -2139,4 +2177,156 @@ async def test_round8_pidfd_fallback_ident_replay_eviction_and_role_order(
     assert act_job.active_replays == 0
     monkeypatch.undo()
 
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_round9_omp_direct_child_events_ident_eio_nonzero_and_fd_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _make_fake_omp(tmp_path)
+    state = tmp_path / "r9_omp_state"
+    mgr = OmpJobManager(
+        state_dir=state,
+        omp_bin=str(fake),
+        watchdog_interval_sec=0.1,
+        cancel_grace_sec=0.25,
+        reader_eof_grace_sec=0.2,
+    )
+
+    # 1. [R9 #1a] Owned direct child that ran `exec env -i` (strips JOB_ID) is cleanly cancelled via pidfd!
+    killpg_calls: list[int] = []
+    real_killpg = os.killpg
+
+    def spy_killpg(pgid: int, sig: int) -> None:
+        if sig != 0:
+            killpg_calls.append(sig)
+        return real_killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", spy_killpg)
+    j_env = await mgr.start(prompt="MODE=EXEC_ENV_STRIPPED", cwd=str(tmp_path), idle_timeout_sec=60)
+    await asyncio.sleep(0.1)
+    c_env = await asyncio.wait_for(mgr.cancel(j_env["job_id"]), timeout=3.0)
+    assert c_env["state"] == "cancelled"
+    assert not has_live_group_members(j_env["pid"])
+    assert killpg_calls == []  # Signalled cleanly via pidfd_send_signal using ppid+start_ticks!
+    monkeypatch.undo()
+
+    # 2. [R9 #1b] When pidfd raises ENOSYS, owned child cancel uses safe unreaped killpg and NEVER calls racy os.kill
+    real_os_kill = os.kill
+
+    def forbid_os_kill(pid: int, sig: int) -> None:
+        if sig != 0:
+            raise AssertionError(f"racy os.kill({pid}, {sig}) must not be called")
+        return real_os_kill(pid, sig)
+
+    def fail_enosys(*args, **kwargs):
+        raise OSError(errno.ENOSYS, "Function not implemented")
+
+    j_nosys = await mgr.start(prompt="MODE=IGNORE_SIGTERM", cwd=str(tmp_path), idle_timeout_sec=60)
+    await asyncio.sleep(0.05)
+    monkeypatch.setattr(os, "pidfd_open", fail_enosys)
+    monkeypatch.setattr(os, "kill", forbid_os_kill)
+    c_nosys = await asyncio.wait_for(mgr.cancel(j_nosys["job_id"]), timeout=3.0)
+    assert c_nosys["state"] == "cancelled"
+    assert not has_live_group_members(j_nosys["pid"])
+    monkeypatch.undo()
+
+    # 3. [R9 #5a & #4] Content-first message_end AFTER earlier progress triggers replay;
+    #    nonzero-exit replays recoverable oversized message AND clears stale progress on unrecoverable!
+    monkeypatch.setattr(omp_manager_mod, "DEFAULT_STREAM_LIMIT", 2048)
+    monkeypatch.setattr(omp_manager_mod, "MAX_REPLAY_MATCH_LINE_BYTES", 8192)
+    j_cfa = await mgr.start(prompt="MODE=CONTENT_BEFORE_ROLE_AFTER_EARLY", cwd=str(tmp_path))
+    cfa_res = await mgr.wait(j_cfa["job_id"])
+    assert cfa_res["state"] == "done"
+    assert cfa_res["final_text"].startswith("CONTENT_FIRST_LATER_")
+
+    j_nz_rec = await mgr.start(prompt="MODE=NONZERO_OVERSIZED_RECOVERABLE", cwd=str(tmp_path))
+    nz_rec_res = await mgr.wait(j_nz_rec["job_id"])
+    assert nz_rec_res["state"] == "failed"
+    assert nz_rec_res["final_text"].startswith("OMP_NZ_REC:")
+
+    j_nz_big = await mgr.start(prompt="MODE=NONZERO_OVERSIZED_UNRECOVERABLE", cwd=str(tmp_path))
+    nz_big_res = await mgr.wait(j_nz_big["job_id"])
+    assert nz_big_res["state"] == "failed"
+    assert nz_big_res["final_text"] == ""
+    assert not (state / j_nz_big["job_id"] / "final.txt").exists()
+    monkeypatch.undo()
+
+    # 4. [R9 #3] Replay EIO discards partial earlier progress and flags read_error=True
+    class _EioFile:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def read(self, _n: int = -1) -> bytes:
+            self._calls += 1
+            if self._calls == 1:
+                return (
+                    json.dumps(
+                        {
+                            "type": "message_end",
+                            "message": {"role": "assistant", "content": [{"type": "text", "text": "PARTIAL_EIO"}]},
+                        }
+                    ).encode()
+                    + b"\n"
+                )
+            raise OSError(errno.EIO, "Input/output error")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    eio_text, _, _, eio_err = omp_manager_mod._recover_text_from_omp_events_open_file(_EioFile())  # type: ignore[arg-type]
+    assert eio_text == ""
+    assert eio_err is True
+
+    # 5. [R9 #6] Unrelated replay on Job A does NOT hold completed Job B's job_dir_fd open
+    j_a = await mgr.start(prompt="job a", cwd=str(tmp_path))
+    await mgr.wait(j_a["job_id"])
+    job_a = mgr._jobs[j_a["job_id"]]
+    job_a.job_dir_fd = os.open(state / j_a["job_id"], os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    rep_started = threading.Event()
+    rep_release = threading.Event()
+    orig_of = omp_manager_mod._recover_text_from_omp_events_open_file
+
+    def hold_a(fobj):
+        rep_started.set()
+        rep_release.wait(timeout=5.0)
+        return orig_of(fobj)
+
+    monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", hold_a)
+    rep_a = asyncio.create_task(mgr._recover_events_async(j_a["job_id"], job=job_a))
+    while not rep_started.is_set():
+        await asyncio.sleep(0.01)
+    assert len(mgr._active_replay_threads) == 1
+    j_b = await mgr.start(prompt="job b finishes during a replay", cwd=str(tmp_path))
+    await mgr.wait(j_b["job_id"])
+    assert mgr._jobs[j_b["job_id"]].job_dir_fd is None  # Closed immediately!
+    rep_release.set()
+    await asyncio.wait_for(rep_a, timeout=5.0)
+    monkeypatch.undo()
+
+    # 6. [R9 #2] Persisted events_ident in meta.json rejects rotated events.jsonl on a FRESH manager's disk wait()!
+    meta_b = json.loads((state / j_b["job_id"] / "meta.json").read_text())
+    assert isinstance(meta_b.get("events_ident"), list) and len(meta_b["events_ident"]) == 2
+    (state / j_b["job_id"] / "final.txt").unlink()
+    ev_path = state / j_b["job_id"] / "events.jsonl"
+    ev_path.rename(ev_path.with_name("events.jsonl.orig"))
+    ev_path.write_text(
+        json.dumps(
+            {
+                "type": "message_end",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "DECOY_FRESH_OMP"}]},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    fresh_mgr = OmpJobManager(state_dir=state, omp_bin=str(fake))
+    fresh_res = await fresh_mgr.wait(j_b["job_id"])
+    assert fresh_res["state"] == "failed"
+    assert "DECOY_FRESH_OMP" not in fresh_res["final_text"]
+    await fresh_mgr.shutdown()
     await mgr.shutdown()

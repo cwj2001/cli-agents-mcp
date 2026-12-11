@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import stat
@@ -99,6 +100,20 @@ elif "MODE=NONZERO_OVERSIZED_FINAL" in prompt:
     final = "NONZERO_RECOVERED:" + ("Z" * 3500)
     emit({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": final}}}})
     sys.exit(1)
+elif "MODE=NONZERO_OVERSIZED_UNRECOVERABLE" in prompt:
+    emit({{"type": "item.completed", "item": {{"id": "m0", "type": "agent_message", "text": "EARLY_PROGRESS"}}}})
+    final = "NONZERO_TOO_BIG:" + ("U" * 10000)
+    emit({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": final}}}})
+    sys.exit(1)
+elif "MODE=RESULT_FIRST_OVERSIZED_MCP_TOOL" in prompt:
+    emit({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": "REAL_CODEX_AFTER_RESULT_FIRST"}}}})
+    # Oversized result-first mcp_tool_call (> replay cap) whose result contains agent_message type!
+    res_blob = json.dumps({{"type": "agent_message", "text": "FAKE_IN_RESULT"}}) + ("M" * 12000)
+    line = '{{"type":"item.completed","item":{{"id":"t1","result":' + json.dumps(res_blob) + ',"type":"mcp_tool_call"}}}}\\n'
+    sys.stdout.write(line)
+    sys.stdout.flush()
+    emit({{"type": "turn.completed", "usage": {{"input_tokens": 100, "output_tokens": 20}}}})
+    sys.exit(0)
 elif is_review:
     final = "REVIEW_OK|ARGV:" + " ".join(args) + "|PROMPT:" + prompt
 elif is_resume:
@@ -930,4 +945,84 @@ async def test_round8_codex_header_filter_ident_replay_and_nonzero_oversized(
     assert act_job.active_replays == 0
     monkeypatch.undo()
 
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_round9_codex_result_first_tail_eio_nonzero_and_persisted_events_ident(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _make_fake_codex(tmp_path)
+    repo = tmp_path / "repo_r9"
+    repo.mkdir()
+    state = tmp_path / "state_r9"
+    mgr = CodexJobManager(state_dir=state, codex_bin=str(fake), cancel_grace_sec=0.3)
+
+    # 1. [R9 #5b] Result-first oversized mcp_tool_call (> replay cap) with nested {"type":"agent_message"}
+    #    is excluded by tail_window and does NOT falsely fail the job!
+    monkeypatch.setattr(codex_manager_mod, "DEFAULT_STREAM_LIMIT", 2048)
+    monkeypatch.setattr(codex_manager_mod, "MAX_REPLAY_MATCH_LINE_BYTES", 8192)
+    j_rf = await mgr.start(prompt="MODE=RESULT_FIRST_OVERSIZED_MCP_TOOL", cwd=str(repo))
+    rf_res = await mgr.wait(j_rf["job_id"])
+    assert rf_res["state"] == "done"
+    assert rf_res["final_text"] == "REAL_CODEX_AFTER_RESULT_FIRST"
+
+    # 2. [R9 #4] Nonzero-exit with unrecoverable oversized final message clears stale EARLY_PROGRESS
+    j_nz_big = await mgr.start(prompt="MODE=NONZERO_OVERSIZED_UNRECOVERABLE", cwd=str(repo))
+    nz_big_res = await mgr.wait(j_nz_big["job_id"])
+    assert nz_big_res["state"] == "failed"
+    assert nz_big_res["final_text"] == ""
+    assert not (state / j_nz_big["job_id"] / "final.txt").exists()
+    monkeypatch.undo()
+
+    # 3. [R9 #3] Replay EIO discards partial earlier progress and flags read_error=True
+    class _EioFile:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def read(self, _n: int = -1) -> bytes:
+            self._calls += 1
+            if self._calls == 1:
+                return (
+                    json.dumps(
+                        {
+                            "type": "item.completed",
+                            "item": {"id": "m0", "type": "agent_message", "text": "PARTIAL_CODEX_EIO"},
+                        }
+                    ).encode()
+                    + b"\n"
+                )
+            raise OSError(errno.EIO, "Input/output error")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    eio_text, _, eio_err = codex_manager_mod._recover_text_from_codex_events_open_file(_EioFile())  # type: ignore[arg-type]
+    assert eio_text == ""
+    assert eio_err is True
+
+    # 4. [R9 #2] Persisted events_ident in meta.json rejects rotated events.jsonl on a FRESH manager's disk wait()!
+    meta_rf = json.loads((state / j_rf["job_id"] / "meta.json").read_text())
+    assert isinstance(meta_rf.get("events_ident"), list) and len(meta_rf["events_ident"]) == 2
+    (state / j_rf["job_id"] / "final.txt").unlink()
+    ev_path = state / j_rf["job_id"] / "events.jsonl"
+    ev_path.rename(ev_path.with_name("events.jsonl.orig"))
+    ev_path.write_text(
+        json.dumps(
+            {
+                "type": "item.completed",
+                "item": {"id": "m1", "type": "agent_message", "text": "DECOY_FRESH_CODEX"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    fresh_mgr = CodexJobManager(state_dir=state, codex_bin=str(fake))
+    fresh_res = await fresh_mgr.wait(j_rf["job_id"])
+    assert fresh_res["state"] == "failed"
+    assert "DECOY_FRESH_CODEX" not in fresh_res["final_text"]
+    await fresh_mgr.shutdown()
     await mgr.shutdown()

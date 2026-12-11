@@ -128,14 +128,15 @@ def _omp_replay_header_matches(header: bytes) -> bool:
     return False
 
 
-def _recover_text_from_omp_events_open_file(fobj: IO[bytes]) -> tuple[str, bool, bool]:
+def _recover_text_from_omp_events_open_file(fobj: IO[bytes]) -> tuple[str, bool, bool, bool]:
     """Recover final assistant text from an owned events.jsonl file in bounded memory.
 
-    Returns (last_text, skipped_assistant_msg_after_last, skipped_agent_end_after_last).
+    Returns (last_text, skipped_assistant_msg_after_last, skipped_agent_end_after_last, read_error).
     """
     last_text = ""
     skipped_msg_after_last = False
     skipped_agent_end_after_last = False
+    read_error = False
 
     def on_oversized_match(prefix: bytes) -> None:
         nonlocal skipped_msg_after_last, skipped_agent_end_after_last
@@ -145,12 +146,17 @@ def _recover_text_from_omp_events_open_file(fobj: IO[bytes]) -> tuple[str, bool,
         elif kind == "agent_end":
             skipped_agent_end_after_last = True
 
+    def on_read_error(_exc: OSError) -> None:
+        nonlocal read_error
+        read_error = True
+
     for ev in iter_matching_jsonl_file(
         fobj,
         OMP_TEXT_NEEDLES,
         max_line_bytes=MAX_REPLAY_MATCH_LINE_BYTES,
         header_filter=_omp_replay_header_matches,
         on_oversized_match=on_oversized_match,
+        on_read_error=on_read_error,
     ):
         ev_type = ev.get("type")
         if ev_type == "agent_end":
@@ -167,7 +173,9 @@ def _recover_text_from_omp_events_open_file(fobj: IO[bytes]) -> tuple[str, bool,
                     last_text = txt
                     skipped_msg_after_last = False
                     skipped_agent_end_after_last = False
-    return last_text, skipped_msg_after_last, skipped_agent_end_after_last
+    if read_error:
+        return "", skipped_msg_after_last, skipped_agent_end_after_last, True
+    return last_text, skipped_msg_after_last, skipped_agent_end_after_last, False
 
 
 def _recover_text_from_omp_events_worker(
@@ -176,29 +184,29 @@ def _recover_text_from_omp_events_worker(
     cancelled: list[bool],
     pinned_dir_fd: int | None = None,
     expected_ident: tuple[int, int] | None = None,
-) -> tuple[str, bool, bool]:
+) -> tuple[str, bool, bool, bool]:
     """Open events.jsonl only once executing in the worker thread (zero FDs held while queued)."""
     if cancelled[0]:
-        return "", False, False
+        return "", False, False, False
     if pinned_dir_fd is not None:
         ev_fd = open_regular_read_fd(pinned_dir_fd, "events.jsonl")
     else:
         with open_job_dir_fd(state_root, job_id, "omp") as dir_fd:
             ev_fd = open_regular_read_fd(dir_fd, "events.jsonl") if dir_fd is not None else None
     if ev_fd is None:
-        return "", False, False
+        return "", False, False, (expected_ident is not None)
     if expected_ident is not None:
         try:
             st = os.fstat(ev_fd)
             if (st.st_dev, st.st_ino) != expected_ident:
                 os.close(ev_fd)
-                return "", False, False
+                return "", False, False, True
         except OSError:
             try:
                 os.close(ev_fd)
             except OSError:
                 pass
-            return "", False, False
+            return "", False, False, True
     try:
         fobj = os.fdopen(ev_fd, "rb")
     except BaseException:
@@ -215,11 +223,17 @@ async def _recover_text_from_omp_events_async(
     job_id: str,
     *,
     pinned_dir_fd: int | None = None,
-) -> tuple[str, bool, bool]:
+    expected_ident: tuple[int, int] | None = None,
+) -> tuple[str, bool, bool, bool]:
     cancelled = [False]
     try:
         return await asyncio.to_thread(
-            _recover_text_from_omp_events_worker, state_root, job_id, cancelled, pinned_dir_fd
+            _recover_text_from_omp_events_worker,
+            state_root,
+            job_id,
+            cancelled,
+            pinned_dir_fd,
+            expected_ident,
         )
     except BaseException:
         cancelled[0] = True
@@ -335,6 +349,7 @@ class OmpJob:
             "stderr_tail": list(self.stderr_tail),
             "telemetry": snap,
             "events_path": str(self.events_path),
+            "events_ident": list(self.events_ident) if self.events_ident is not None else None,
             "final_text_path": str(self.final_text_path),
         }
 
@@ -420,7 +435,7 @@ class OmpJobManager:
         pinned_dir_fd: int | None = None,
         expected_ident: tuple[int, int] | None = None,
         allow_during_shutdown: bool = False,
-    ) -> tuple[str, bool, bool]:
+    ) -> tuple[str, bool, bool, bool]:
         if self._shutting_down and not allow_during_shutdown:
             raise RuntimeError("OmpJobManager is shutting down; refusing new replay.")
         tracked_job = job
@@ -449,7 +464,7 @@ class OmpJobManager:
                 thread_done.set_result(None)
             self._active_replay_threads.discard(thread_done)
 
-        def _run_worker() -> tuple[str, bool, bool]:
+        def _run_worker() -> tuple[str, bool, bool, bool]:
             started[0] = True
             try:
                 return _recover_text_from_omp_events_worker(
@@ -469,11 +484,11 @@ class OmpJobManager:
                             tracked_job.active_replays = max(0, tracked_job.active_replays - 1)
                     self._active_replay_threads.discard(thread_done)
 
-        task: asyncio.Task[tuple[str, bool, bool]] = asyncio.create_task(
+        task: asyncio.Task[tuple[str, bool, bool, bool]] = asyncio.create_task(
             asyncio.to_thread(_run_worker)
         )
 
-        def _on_task_done(t: asyncio.Task[tuple[str, bool, bool]]) -> None:
+        def _on_task_done(t: asyncio.Task[tuple[str, bool, bool, bool]]) -> None:
             if not t.cancelled():
                 t.exception()
             if not started[0]:
@@ -517,7 +532,6 @@ class OmpJobManager:
             and job.terminated
             and job.active_replays == 0
             and (not job.telemetry.final_text or job.final_text_saved)
-            and not self._active_replay_threads
         ):
             job.close_dir_fd()
             self._evict_old_terminal_jobs()
@@ -1423,6 +1437,9 @@ class OmpJobManager:
                 oversized_msg_after_final_text = True
             elif kind == "agent_end":
                 oversized_agent_end_after_final_text = True
+            elif b'"message_end"' in prefix and b'"role"' not in prefix:
+                # Content-first message_end pushed "role" past prefix; conservatively trigger replay.
+                oversized_msg_after_final_text = True
 
         def mark_spool_error(_exc: OSError) -> None:
             job.spool_complete = False
@@ -1625,7 +1642,7 @@ class OmpJobManager:
             # agent_end overflowed (e.g. bulky tool messages), preserve live final_text!
             unrecovered_oversized = False
             has_live_text = bool(job.telemetry.final_text)
-            if exit_code == 0 and not job.spool_complete and (
+            if not job.spool_complete and (
                 oversized_msg_after_final_text
                 or (oversized_agent_end_after_final_text and not has_live_text)
             ):
@@ -1636,25 +1653,38 @@ class OmpJobManager:
                     (oversized_msg_after_final_text or oversized_agent_end_after_final_text)
                     and job.spool_complete
                 )
-                if exit_code == 0 and need_replay:
+                if need_replay:
                     if job.events_ident is not None:
-                        recovered, skipped_msg, skipped_agent_end = await self._recover_events_async(
-                            job.job_id,
-                            job=job,
-                            expected_ident=job.events_ident,
-                            allow_during_shutdown=True,
+                        recovered, skipped_msg, skipped_agent_end, replay_read_err = (
+                            await self._recover_events_async(
+                                job.job_id,
+                                job=job,
+                                expected_ident=job.events_ident,
+                                allow_during_shutdown=True,
+                            )
                         )
                     else:
-                        recovered, skipped_msg, skipped_agent_end = "", False, False
-                    if oversized_msg_after_final_text and (skipped_msg or not recovered):
-                        unrecovered_oversized = True
-                        job.telemetry.final_text = ""
-                    elif oversized_agent_end_after_final_text and not has_live_text and (
-                        skipped_agent_end or not recovered
+                        recovered, skipped_msg, skipped_agent_end, replay_read_err = (
+                            "",
+                            False,
+                            False,
+                            oversized_msg_after_final_text
+                            or (oversized_agent_end_after_final_text and not has_live_text),
+                        )
+                    if oversized_msg_after_final_text and (
+                        replay_read_err or skipped_msg or not recovered
                     ):
                         unrecovered_oversized = True
                         job.telemetry.final_text = ""
-                    elif recovered:
+                    elif oversized_agent_end_after_final_text and not has_live_text and (
+                        replay_read_err or skipped_agent_end or not recovered
+                    ):
+                        unrecovered_oversized = True
+                        job.telemetry.final_text = ""
+                    elif replay_read_err and not has_live_text:
+                        unrecovered_oversized = True
+                        job.telemetry.final_text = ""
+                    elif recovered and not replay_read_err:
                         job.telemetry.final_text = recovered
 
             if job.telemetry.final_text and not unrecovered_oversized:
@@ -1674,11 +1704,11 @@ class OmpJobManager:
                     job.error = job.error or f"Warning: failed to write final.txt ({exc})"
 
             if job.state == "running":
-                if unrecovered_oversized:
+                if unrecovered_oversized and exit_code == 0:
                     job.state = "failed"
                     job.error = (
                         f"Final assistant response exceeded replay limit ({MAX_REPLAY_MATCH_LINE_BYTES} bytes) "
-                        f"or spool was incomplete; inspect raw log at {job.events_path}."
+                        f"or spool was incomplete/unreadable; inspect raw log at {job.events_path}."
                     )
                 elif exit_code == 0 and (job.telemetry.is_terminal or bool(job.telemetry.final_text)):
                     job.state = "done"
@@ -1765,7 +1795,6 @@ class OmpJobManager:
                 and job.terminated
                 and job.active_replays == 0
                 and (not job.telemetry.final_text or job.final_text_saved)
-                and not self._active_replay_threads
             ):
                 job.close_dir_fd()
             self._reservations.release(job.session_id)
@@ -1970,13 +1999,24 @@ class OmpJobManager:
                 if final_text:
                     source_path = verify_artifact_path_matches_fd(dir_fd, "final.txt", job_dir / "final.txt")
         if not final_text:
-            recovered, skipped_msg, skipped_agent_end = await self._recover_events_async(job_id)
-            if skipped_msg or (skipped_agent_end and not recovered):
+            raw_ev_ident = meta.get("events_ident")
+            expected_ev_ident: tuple[int, int] | None = (
+                (int(raw_ev_ident[0]), int(raw_ev_ident[1]))
+                if isinstance(raw_ev_ident, list)
+                and len(raw_ev_ident) == 2
+                and isinstance(raw_ev_ident[0], int)
+                and isinstance(raw_ev_ident[1], int)
+                else None
+            )
+            recovered, skipped_msg, skipped_agent_end, replay_read_err = (
+                await self._recover_events_async(job_id, expected_ident=expected_ev_ident)
+            )
+            if replay_read_err or skipped_msg or (skipped_agent_end and not recovered):
                 meta = dict(meta)
                 meta["state"] = "failed"
                 meta["error"] = (
                     meta.get("error")
-                    or f"Final assistant response exceeded replay limit ({MAX_REPLAY_MATCH_LINE_BYTES} bytes); "
+                    or f"Failed to replay final assistant response from events.jsonl (exceeded {MAX_REPLAY_MATCH_LINE_BYTES} bytes, I/O error, or rotated log); "
                     f"inspect raw log at {meta.get('events_path') or (job_dir / 'events.jsonl')}."
                 )
                 final_text = ""
@@ -2230,10 +2270,8 @@ class OmpJobManager:
                 try:
                     job.persist(force=True)
                     job.persisted_terminal = True
-                    if (
-                        job.active_replays == 0
-                        and (not job.telemetry.final_text or job.final_text_saved)
-                        and not self._active_replay_threads
+                    if job.active_replays == 0 and (
+                        not job.telemetry.final_text or job.final_text_saved
                     ):
                         job.close_dir_fd()
                 except OSError:
