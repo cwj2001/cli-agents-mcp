@@ -215,6 +215,78 @@ def test_error_result_compaction_and_malformed_usage_sanitization() -> None:
     json.dumps(snap).encode("utf-8")
 
 
+def test_result_model_usage_sums_across_models_and_falls_back_to_usage() -> None:
+    tel = ClaudeTelemetry()
+    t0 = 20.0
+    tel.apply_event(
+        {
+            "type": "result",
+            "subtype": "success",
+            "session_id": "ses-multi",
+            "is_error": False,
+            "num_turns": 3,
+            "total_cost_usd": 0.1234,
+            # Per-turn usage (smaller than whole-job modelUsage)
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "cache_read_input_tokens": 50,
+                "cache_creation_input_tokens": 10,
+                "output_tokens_details": {"thinking_tokens": 42},
+            },
+            "modelUsage": {
+                "claude-sonnet-5-5": {
+                    "inputTokens": 1000,
+                    "outputTokens": 250,
+                    "cacheReadInputTokens": 3000,
+                    "cacheCreationInputTokens": 400,
+                },
+                "claude-haiku-4-5": {
+                    "inputTokens": 200,
+                    "outputTokens": 50,
+                    "cacheReadInputTokens": 500,
+                    "cacheCreationInputTokens": 100,
+                },
+                "ignored-non-dict": "bad",
+            },
+            "result": "Done",
+        },
+        now=t0 + 1,
+        started_at=t0,
+    )
+    snap = tel.snapshot(now=t0 + 2)
+    assert snap["usage"] == {
+        "input_tokens": 1200,
+        "output_tokens": 300,
+        "cache_read_tokens": 3500,
+        "cache_creation_tokens": 500,
+        "thinking_tokens": 42,
+        "total_tokens": 5500,
+        "cost_usd": 0.1234,
+    }
+
+    # Empty modelUsage falls back cleanly to result.usage
+    tel2 = ClaudeTelemetry()
+    tel2.apply_event(
+        {
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "usage": {
+                "input_tokens": 70,
+                "output_tokens": 30,
+                "cache_read_input_tokens": 10,
+                "cache_creation_input_tokens": 5,
+            },
+            "modelUsage": {},
+            "result": "Fallback",
+        },
+        now=t0 + 1,
+        started_at=t0,
+    )
+    assert tel2.snapshot(now=t0 + 2)["usage"]["total_tokens"] == 115
+
+
 def test_claude_helpers() -> None:
     assert summarize_tool_args("Bash", {"command": "pytest  -q"}) == "pytest -q"
     assert summarize_tool_args("Edit", {"file_path": "a/b.py"}) == "a/b.py"

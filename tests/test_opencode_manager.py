@@ -172,6 +172,23 @@ async def test_opencode_start_resume_fork_flags_validation_and_recursion_guard(
     )
 
     # 1. Start with model + variant, read_only=True -> --agent plan, worktree name, relative file
+    # 1. Start read-only (enforces --agent plan, NEVER passes --auto, preserves JSONC user config,
+    #    and sets default-deny + read-only allowlist on BOTH global permission and agent.plan.permission)
+    monkeypatch.setenv(
+        "OPENCODE_CONFIG_CONTENT",
+        """{
+          // user JSONC comment with trailing comma + unsafe plan override
+          "small_model": "openai/gpt-mini",
+          "permissions": [{"action": "bash", "resource": "*", "effect": "allow"}],
+          "agent": {
+            "plan": {
+              "temperature": 0.2,
+              "permission": {"*": "allow", "bash": "allow",},
+            },
+            "build": {"temperature": 0.7,},
+          },
+        }""",
+    )
     started = await mgr.start(
         prompt="audit module",
         cwd=str(repo),
@@ -189,8 +206,19 @@ async def test_opencode_start_resume_fork_flags_validation_and_recursion_guard(
     assert res["touched_files"] == ["app.py"]
     assert "--standalone --format json --archived" in res["final_text"]
     assert "--auto" not in res["final_text"]
-    assert '"action": "bash", "resource": "*", "effect": "deny"' in res["final_text"]
-    assert '"action": "edit", "resource": "*", "effect": "deny"' in res["final_text"]
+    cfg_raw = res["final_text"].split("|CFG:", 1)[1]
+    cfg_obj = json.loads(cfg_raw)
+    assert cfg_obj["small_model"] == "openai/gpt-mini"
+    assert "permissions" not in cfg_obj
+    assert cfg_obj["permission"]["*"] == "deny"
+    assert cfg_obj["permission"]["read"]["*"] == "allow"
+    assert cfg_obj["permission"]["read"]["*.env"] == "deny"
+    assert cfg_obj["permission"]["grep"] == "allow"
+    assert cfg_obj["permission"]["glob"] == "allow"
+    assert cfg_obj["permission"]["list"] == "allow"
+    assert cfg_obj["agent"]["plan"]["temperature"] == 0.2
+    assert cfg_obj["agent"]["plan"]["permission"] == cfg_obj["permission"]
+    assert cfg_obj["agent"]["build"] == {"temperature": 0.7}
     assert "--model openai/gpt-6.2-sol#high" in res["final_text"]
     assert "--agent plan" in res["final_text"]
     assert "--worktree review-wt" in res["final_text"]
@@ -201,18 +229,21 @@ async def test_opencode_start_resume_fork_flags_validation_and_recursion_guard(
     await mgr.wait(started["job_id"], idle_timeout_sec=7)
     assert mgr.status(started["job_id"])["idle_timeout_sec"] == orig_idle
 
-    # 2. Resume continue inherits model/agent/read_only (still no --auto + deny perms) and overrides variant cleanly
+    # 2. Resume continue inherits model/agent/read_only (still no --auto + default-deny perms) and overrides variant cleanly
     cont = await mgr.resume(job_id=started["job_id"], prompt="follow up", mode="continue", variant="low")
     cont_res = await mgr.wait(cont["job_id"])
     assert cont_res["state"] == "done"
     assert cont_res["session_id"] == "ses_new_001"
     assert "--session ses_new_001" in cont_res["final_text"]
     assert "--auto" not in cont_res["final_text"]
-    assert '"action": "write", "resource": "*", "effect": "deny"' in cont_res["final_text"]
+    cont_cfg = json.loads(cont_res["final_text"].split("|CFG:", 1)[1])
+    assert cont_cfg["permission"]["*"] == "deny"
+    assert cont_cfg["agent"]["plan"]["permission"]["*"] == "deny"
     assert "--fork" not in cont_res["final_text"]
     assert "--worktree" not in cont_res["final_text"]
     assert "--model openai/gpt-6.2-sol#low" in cont_res["final_text"]
     assert "--agent plan" in cont_res["final_text"]
+    monkeypatch.delenv("OPENCODE_CONFIG_CONTENT", raising=False)
 
     # 3. Resume fork releases parent lock once new forked session_id binds so parent can run concurrently
     forked = await mgr.resume(job_id=started["job_id"], prompt="MODE=SLOW_FORK", mode="fork")
@@ -236,7 +267,7 @@ async def test_opencode_start_resume_fork_flags_validation_and_recursion_guard(
     writable = await mgr.start(prompt="writable run", cwd=str(repo))
     writable_res = await mgr.wait(writable["job_id"])
     assert "--auto" in writable_res["final_text"]
-    assert '"effect": "deny"' not in writable_res["final_text"]
+    assert '"*": "deny"' not in writable_res["final_text"]
 
     no_auto = await mgr.start(prompt="no auto", cwd=str(repo), auto_approve=False)
     no_auto_res = await mgr.wait(no_auto["job_id"])
@@ -325,7 +356,9 @@ async def test_opencode_config_dir_env_and_sqlite_session_existence(
     db = data_dir / "opencode.db"
     con = sqlite3.connect(db)
     con.execute("CREATE TABLE session (id TEXT PRIMARY KEY)")
+    con.execute("CREATE TABLE session_v2 (id TEXT PRIMARY KEY)")
     con.execute("INSERT INTO session (id) VALUES (?)", ("ses_new_001",))
+    con.execute("INSERT INTO session_v2 (id) VALUES (?)", ("ses_new_001",))
     con.commit()
     con.close()
 
@@ -338,17 +371,55 @@ async def test_opencode_config_dir_env_and_sqlite_session_existence(
         r1 = await mgr.wait(h1["job_id"])
         assert r1["session_id"] == "ses_new_001"
 
-        # Existing session in opencode.db resumes cleanly
+        # Existing session in session_v2 resumes cleanly
         h2 = await mgr.resume(job_id=h1["job_id"], prompt="still there")
         assert (await mgr.wait(h2["job_id"]))["state"] == "done"
 
-        # Delete session from opencode.db -> resume rejects cleanly before spawning
+        # Delete session from session_v2 (even with stale legacy session row) -> rejected before spawning
         con = sqlite3.connect(db)
-        con.execute("DELETE FROM session WHERE id = ?", ("ses_new_001",))
+        con.execute("DELETE FROM session_v2 WHERE id = ?", ("ses_new_001",))
         con.commit()
         con.close()
         with pytest.raises(ValueError, match="no longer exists in local storage"):
             await mgr.resume(job_id=h1["job_id"], prompt="gone")
+
+        # OPENCODE_DB overrides default opencode.db (honored even without explicit data_dir)
+        alt_db = tmp_path / "custom_oc.db"
+        con = sqlite3.connect(alt_db)
+        con.execute("CREATE TABLE session_v2 (id TEXT PRIMARY KEY)")
+        con.execute("INSERT INTO session_v2 (id) VALUES (?)", ("ses_new_001",))
+        con.commit()
+        con.close()
+        monkeypatch.setenv("OPENCODE_DB", str(alt_db))
+        mgr_env_db = OpencodeJobManager(state_dir=tmp_path / "state_db", opencode_bin=str(fake))
+        try:
+            h3 = await mgr_env_db.resume(job_id=h1["job_id"], prompt="via OPENCODE_DB")
+            assert (await mgr_env_db.wait(h3["job_id"]))["state"] == "done"
+
+            con = sqlite3.connect(alt_db)
+            con.execute("DELETE FROM session_v2 WHERE id = ?", ("ses_new_001",))
+            con.commit()
+            con.close()
+            with pytest.raises(ValueError, match="no longer exists in local storage"):
+                await mgr_env_db.resume(job_id=h1["job_id"], prompt="gone from alt db")
+
+            # Legacy DB with only `session` table (no session_v2) still falls back cleanly
+            legacy_db = tmp_path / "legacy_oc.db"
+            con = sqlite3.connect(legacy_db)
+            con.execute("CREATE TABLE session (id TEXT PRIMARY KEY)")
+            con.execute("INSERT INTO session (id) VALUES (?)", ("ses_new_001",))
+            con.commit()
+            con.close()
+            monkeypatch.setenv("OPENCODE_DB", str(legacy_db))
+            h4 = await mgr_env_db.resume(job_id=h1["job_id"], prompt="legacy table ok")
+            assert (await mgr_env_db.wait(h4["job_id"]))["state"] == "done"
+
+            # OPENCODE_DB=:memory: fails open
+            monkeypatch.setenv("OPENCODE_DB", ":memory:")
+            h5 = await mgr_env_db.resume(job_id=h1["job_id"], prompt="memory db ok")
+            assert (await mgr_env_db.wait(h5["job_id"]))["state"] == "done"
+        finally:
+            await mgr_env_db.shutdown()
     finally:
         await mgr.shutdown()
 

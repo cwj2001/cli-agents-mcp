@@ -52,7 +52,7 @@ src/cli_agents_mcp/
 
 ### `opencode` (`python3 -m cli_agents_mcp.opencode`)
 - `opencode_models` — compact `provider/model` selectors from `opencode models --standalone` and non-secret config defaults
-- `opencode_start` — non-blocking `opencode run --standalone --format json` run (`model`, `variant`, `agent`, `read_only` -> `plan` with write/shell denied & no `--auto`, `auto_approve`, `worktree`, `files`, `idle_timeout_sec`)
+- `opencode_start` — non-blocking `opencode run --standalone --format json` run (`model`, `variant`, `agent`, `read_only` -> `--agent plan` without `--auto` plus default-deny `OPENCODE_CONFIG_CONTENT` on `permission` & `agent.plan.permission`, `auto_approve`, `worktree`, `files`, `idle_timeout_sec`)
 - `opencode_wait` — event-driven wait with live MCP progress updates
 - `opencode_status` — live telemetry or job list
 - `opencode_resume` — continue (`mode="continue"`) or fork (`mode="fork"`) an existing `session_id`
@@ -60,7 +60,7 @@ src/cli_agents_mcp/
 
 ### `claude` (`python3 -m cli_agents_mcp.claude`)
 - `claude_models` — non-secret configured defaults/aliases from `~/.claude/settings.json`, valid effort levels, and permission modes
-- `claude_start` — non-blocking `claude -p --output-format stream-json --verbose --include-partial-messages` run (`model`, `effort`, `read_only` -> `plan` + `Read,Grep,Glob` + `--strict-mcp-config`, `permission_mode`, `tools`, `allowed_tools`, `no_mcp`, `max_budget_usd`, `add_dirs`, `worktree`, `idle_timeout_sec`)
+- `claude_start` — non-blocking `claude -p --output-format stream-json --verbose --include-partial-messages` run (`model`, `effort`, `read_only` -> `--permission-mode plan --tools Read,Grep,Glob --settings '{"disableAllHooks":true}'` with MCP disabled via `--strict-mcp-config`, falling back to `--disallowed-tools mcp__*` on managed workstations, `permission_mode`, `tools`, `allowed_tools`, `no_mcp`, `max_budget_usd`, `add_dirs`, `worktree`, `idle_timeout_sec`)
 - `claude_wait` — event-driven wait with live MCP progress updates
 - `claude_status` — live telemetry or job list
 - `claude_resume` — continue (`mode="continue"`), restore (`mode="restore"`), or fork (`mode="fork"`) a session
@@ -68,7 +68,7 @@ src/cli_agents_mcp/
 
 ### `agy` (`python3 -m cli_agents_mcp.agy`)
 - `agy_models` — model IDs from `agy models`, valid effort/mode options, and non-secret `~/.gemini/antigravity-cli/settings.json` defaults
-- `agy_start` — non-blocking `agy --input-format stream-json --output-format stream-json` run (`model`, `effort`, `read_only` -> `--mode plan`, `mode`, `sandbox`, `dangerously_skip_permissions`, `add_dirs`, `idle_timeout_sec`)
+- `agy_start` — non-blocking `agy --input-format stream-json --output-format stream-json` run (`model`, `effort`, `read_only` -> `--sandbox` + session-only `--settings` explicit `deny` rules for `write_file(*)`, `command(*)`, `mcp(*)`, `execute_url(*)`, `download_url(*)` overriding saved grants [upstream `agy 1.5.29` has no CLI flag to disable user/project hooks, though `PreToolUse` cannot bypass explicit `deny` rules], `mode`, `sandbox`, `dangerously_skip_permissions`, `add_dirs`, `idle_timeout_sec`)
 - `agy_wait` — event-driven wait with live MCP progress updates
 - `agy_status` — live telemetry or job list
 - `agy_resume` — continue (`mode="continue"`) or restore (`mode="restore"`) an existing `conversation_id` (`--resume`)

@@ -6,7 +6,6 @@ import asyncio
 import errno
 import json
 import os
-import re
 import sqlite3
 import stat
 import time
@@ -71,10 +70,19 @@ from ..runtime import (
 from .events import OpencodeTelemetry
 
 VALID_RESUME_MODES = ("continue", "fork")
-READ_ONLY_PERMISSION_RULES: tuple[dict[str, str], ...] = tuple(
-    {"action": action, "resource": "*", "effect": "deny"}
-    for action in ("bash", "shell", "edit", "write", "patch", "apply_patch", "multiedit")
-)
+READ_ONLY_PERMISSION_MAP: dict[str, Any] = {
+    "*": "deny",
+    "read": {
+        "*": "allow",
+        "*.env": "deny",
+        "*.env.*": "deny",
+        "*.env.example": "allow",
+    },
+    "grep": "allow",
+    "glob": "allow",
+    "list": "allow",
+    "ls": "allow",
+}
 ACTIVE_OR_ORPHAN_STATES = ("running", "orphaned", "orphaned_unverified")
 OPENCODE_SESSION_NEEDLES = (b'"sessionID"',)
 OPENCODE_TEXT_NEEDLES = (b'"type":"text"', b'"type": "text"')
@@ -95,7 +103,12 @@ OPENCODE_NON_TEXT_NEEDLES = (
     b'"type": "error"',
 )
 _PERMANENT_OPEN_ERRNOS = (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EISDIR, errno.ENXIO)
-_TRAILING_COMMA_RE = re.compile(r",(\s*[}\]])")
+
+
+def _read_only_permission_map() -> dict[str, Any]:
+    return {
+        k: dict(v) if isinstance(v, dict) else v for k, v in READ_ONLY_PERMISSION_MAP.items()
+    }
 
 
 def _strip_jsonc(raw: str) -> str:
@@ -132,7 +145,40 @@ def _strip_jsonc(raw: str) -> str:
         else:
             out.append(ch)
             i += 1
-    return _TRAILING_COMMA_RE.sub(r"\1", "".join(out))
+    no_comments = "".join(out)
+    res: list[str] = []
+    in_str = False
+    esc = False
+    m = len(no_comments)
+    i = 0
+    while i < m:
+        ch = no_comments[i]
+        if in_str:
+            res.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+        elif ch == '"':
+            in_str = True
+            res.append(ch)
+            i += 1
+        elif ch == ",":
+            j = i + 1
+            while j < m and no_comments[j] in " \t\r\n":
+                j += 1
+            if j < m and no_comments[j] in "}]":
+                i += 1
+            else:
+                res.append(ch)
+                i += 1
+        else:
+            res.append(ch)
+            i += 1
+    return "".join(res)
 
 
 def _opencode_header_is_text(header: bytes) -> bool:
@@ -827,35 +873,58 @@ class OpencodeJobManager:
             extra.update(call_chain_env)
         env = build_child_env(binary_bin_dirs(opencode_bin), extra_env=extra or None)
         if read_only:
-            # Enforce hard write/shell denies via OPENCODE_CONFIG_CONTENT on top of `--agent plan`.
+            # Enforce default-deny + read-only allowlist in BOTH global permission and agent.plan.permission
+            # so neither per-agent user overrides nor MCP write tools can write or run shell commands.
             cfg: dict[str, Any] = {}
             raw_existing = env.get("OPENCODE_CONFIG_CONTENT")
             if raw_existing:
                 try:
-                    parsed = json.loads(raw_existing)
+                    parsed = json.loads(_strip_jsonc(raw_existing))
                     if isinstance(parsed, dict):
                         cfg = parsed
                 except (json.JSONDecodeError, ValueError, RecursionError):
                     cfg = {}
-            perms = cfg.get("permissions")
-            merged = list(perms) if isinstance(perms, list) else []
-            merged.extend(READ_ONLY_PERMISSION_RULES)
-            cfg["permissions"] = merged
+            cfg.pop("permissions", None)
+            cfg["permission"] = _read_only_permission_map()
+            raw_agents = cfg.get("agent")
+            agent_cfg = dict(raw_agents) if isinstance(raw_agents, dict) else {}
+            raw_plan = agent_cfg.get("plan")
+            plan_cfg = dict(raw_plan) if isinstance(raw_plan, dict) else {}
+            plan_cfg.pop("permissions", None)
+            plan_cfg["permission"] = _read_only_permission_map()
+            agent_cfg["plan"] = plan_cfg
+            cfg["agent"] = agent_cfg
             env["OPENCODE_CONFIG_CONTENT"] = json.dumps(cfg)
         return env
 
     def _native_session_exists(self, session_id: str) -> bool | None:
-        """Fast read-only SQLite check for session existence in opencode.db; returns None if unavailable."""
-        if not self._explicit_data_dir and self._explicit_opencode_bin is not None:
-            return None
-        db_path = self._data_dir / "opencode.db"
+        """Fast read-only SQLite check for session existence (session_v2, legacy session fallback)."""
+        env_db = (os.environ.get("OPENCODE_DB") or "").strip()
+        if env_db:
+            if env_db == ":memory:":
+                return None
+            db_path = self._data_dir / env_db
+        else:
+            if not self._explicit_data_dir and self._explicit_opencode_bin is not None:
+                return None
+            db_path = self._data_dir / "opencode.db"
         try:
             if not db_path.is_file():
                 return None
             uri = f"{db_path.resolve().as_uri()}?mode=ro"
             con = sqlite3.connect(uri, uri=True, timeout=0.5)
             try:
-                row = con.execute("SELECT 1 FROM session WHERE id = ? LIMIT 1", (session_id,)).fetchone()
+                try:
+                    row = con.execute(
+                        "SELECT 1 FROM session_v2 WHERE id = ? LIMIT 1", (session_id,)
+                    ).fetchone()
+                    return row is not None
+                except sqlite3.OperationalError as exc:
+                    if "no such table" not in str(exc).lower():
+                        raise
+                row = con.execute(
+                    "SELECT 1 FROM session WHERE id = ? LIMIT 1", (session_id,)
+                ).fetchone()
                 return row is not None
             finally:
                 con.close()

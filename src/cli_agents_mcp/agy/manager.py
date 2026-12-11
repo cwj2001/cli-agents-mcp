@@ -69,10 +69,31 @@ from ..runtime import (
 from .events import AgyTelemetry
 
 VALID_EFFORT_LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
-VALID_MODES = ("plan", "accept-edits", "auto")
+VALID_MODES = ("default", "plan", "accept-edits", "auto")
 VALID_RESUME_MODES = ("continue", "restore")
 DEFAULT_RESTORE_PROMPT = "Continue from where the previous turn was interrupted."
 ACTIVE_OR_ORPHAN_STATES = ("running", "orphaned", "orphaned_unverified")
+READ_ONLY_SETTINGS_JSON = json.dumps(
+    {
+        "agentMode": "",
+        "toolPermission": "request-review",
+        "artifactReviewPolicy": "asks-for-review",
+        "allowNonWorkspaceAccess": False,
+        "enableTerminalSandbox": True,
+        "permissions": {
+            "allow": [],
+            "deny": [
+                "write_file(*)",
+                "command(*)",
+                "mcp(*)",
+                "execute_url(*)",
+                "download_url(*)",
+            ],
+        },
+    },
+    separators=(",", ":"),
+)
+DEFAULT_MODE_SETTINGS_JSON = json.dumps({"agentMode": ""}, separators=(",", ":"))
 
 AGY_CONV_NEEDLES = (b'"conversation_id"',)
 AGY_RESULT_NEEDLES = (b'"event":"result"', b'"event": "result"')
@@ -1014,7 +1035,9 @@ class AgyJobManager:
                 )
             if mode == "auto":
                 raise ValueError("Cannot combine read_only=True with mode='auto'.")
-            effective_mode = "plan"
+            # Use default mode (agentMode="") with strict --settings deny rules + --sandbox;
+            # --mode plan alone only prepends /plan and stalls if plan artifact writes are denied.
+            effective_mode = "default"
         else:
             effective_mode = mode
 
@@ -1037,6 +1060,7 @@ class AgyJobManager:
         agy_bin: str,
         *,
         mode: str,
+        read_only: bool = False,
         model: str | None,
         effort: str | None,
         sandbox: bool,
@@ -1051,19 +1075,24 @@ class AgyJobManager:
             "stream-json",
             "--output-format",
             "stream-json",
-            "--mode",
-            mode,
             "--print-timeout",
             "0s",
         ]
+        if read_only:
+            argv.extend(["--settings", READ_ONLY_SETTINGS_JSON, "--sandbox"])
+        else:
+            if mode == "default":
+                argv.extend(["--settings", DEFAULT_MODE_SETTINGS_JSON])
+            else:
+                argv.extend(["--mode", mode])
+            if sandbox:
+                argv.append("--sandbox")
+            if dangerously_skip_permissions:
+                argv.append("--dangerously-skip-permissions")
         if model:
             argv.extend(["--model", model])
         if effort:
             argv.extend(["--effort", effort])
-        if sandbox:
-            argv.append("--sandbox")
-        if dangerously_skip_permissions:
-            argv.append("--dangerously-skip-permissions")
         if add_dirs:
             for d in add_dirs:
                 argv.extend(["--add-dir", d])
@@ -1106,13 +1135,15 @@ class AgyJobManager:
         job_id = f"agy-{uuid.uuid4().hex[:16]}"
         job_dir, job_dir_fd = self._create_job_dir(job_id)
 
+        effective_sandbox = True if read_only else sandbox
         try:
             argv = self._build_argv(
                 agy_bin,
                 mode=effective_mode,
+                read_only=read_only,
                 model=clean_model,
                 effort=clean_effort,
-                sandbox=sandbox,
+                sandbox=effective_sandbox,
                 dangerously_skip_permissions=(dangerously_skip_permissions and not read_only),
                 add_dirs=resolved_add_dirs,
             )
@@ -1136,7 +1167,7 @@ class AgyJobManager:
             effort=clean_effort,
             mode=effective_mode,
             read_only=read_only,
-            sandbox=sandbox,
+            sandbox=effective_sandbox,
             dangerously_skip_permissions=(dangerously_skip_permissions and not read_only),
             add_dirs=resolved_add_dirs,
             idle_timeout_sec=idle_timeout_sec,
@@ -1191,8 +1222,8 @@ class AgyJobManager:
         eff_model_in = model if model is not None else prior.get("requested_model")
         eff_effort_in = effort if effort is not None else prior.get("requested_effort")
         eff_read_only = bool(prior.get("read_only", False))
-        eff_exec_mode = str(prior.get("mode") or ("plan" if eff_read_only else "accept-edits"))
-        eff_sandbox = bool(prior.get("sandbox", False))
+        eff_exec_mode = str(prior.get("mode") or ("default" if eff_read_only else "accept-edits"))
+        eff_sandbox = True if eff_read_only else bool(prior.get("sandbox", False))
         eff_skip_perm = bool(prior.get("dangerously_skip_permissions", False)) and not eff_read_only
         prior_add_dirs = prior.get("add_dirs")
         eff_add_dirs_in = prior_add_dirs if isinstance(prior_add_dirs, list) else None
@@ -1232,6 +1263,7 @@ class AgyJobManager:
             argv = self._build_argv(
                 agy_bin,
                 mode=effective_mode,
+                read_only=eff_read_only,
                 model=clean_model,
                 effort=clean_effort,
                 sandbox=eff_sandbox,

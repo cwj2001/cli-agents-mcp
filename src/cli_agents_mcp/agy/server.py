@@ -13,7 +13,7 @@ from ..runtime import DEFAULT_IDLE_TIMEOUT_SEC
 from .manager import AgyJobManager
 
 EffortLevel = Literal["none", "low", "medium", "high", "xhigh", "max"]
-ExecutionMode = Literal["plan", "accept-edits", "auto"]
+ExecutionMode = Literal["default", "plan", "accept-edits", "auto"]
 ResumeMode = Literal["continue", "restore"]
 
 SERVER_INSTRUCTIONS = (
@@ -74,7 +74,9 @@ async def agy_start(
 ) -> dict[str, Any]:
     """Start a non-blocking `agy` stream-json job and return job_id immediately.
 
-    Pass prompt verbatim (no boilerplate). Set read_only=True for analysis/review (uses --mode plan).
+    Pass prompt verbatim (no boilerplate). Set read_only=True for analysis/review (session-only
+    --settings denies write_file/command/mcp/execute_url/download_url, forces default/request-review
+    mode & --sandbox; user hooks cannot be disabled via CLI flags in agy 1.5.29).
     idle_timeout_sec kills only on prolonged silence (0 disables); there is no hard wall-clock timeout.
     """
     return await _get_manager(ctx).start(

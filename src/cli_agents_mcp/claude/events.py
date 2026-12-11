@@ -259,8 +259,29 @@ class ClaudeTelemetry:
             if ev.get("total_cost_usd") is not None:
                 self.cost_usd = safe_float(ev.get("total_cost_usd"))
 
+            model_usage = ev.get("modelUsage")
             usage = ev.get("usage")
-            if isinstance(usage, dict):
+            used_model_usage = False
+            if isinstance(model_usage, dict):
+                entries = [v for v in model_usage.values() if isinstance(v, dict)]
+                if entries:
+                    used_model_usage = True
+                    self.input_tokens = sum(safe_int(e.get("inputTokens")) for e in entries)
+                    self.output_tokens = sum(safe_int(e.get("outputTokens")) for e in entries)
+                    self.cache_read_tokens = sum(
+                        safe_int(e.get("cacheReadInputTokens")) for e in entries
+                    )
+                    self.cache_creation_tokens = sum(
+                        safe_int(e.get("cacheCreationInputTokens")) for e in entries
+                    )
+                    model_thinking = sum(safe_int(e.get("thinkingTokens")) for e in entries)
+                    if model_thinking > 0:
+                        self.thinking_tokens = model_thinking
+                    elif isinstance(usage, dict):
+                        out_details = usage.get("output_tokens_details")
+                        if isinstance(out_details, dict):
+                            self.thinking_tokens = safe_int(out_details.get("thinking_tokens"))
+            if not used_model_usage and isinstance(usage, dict):
                 self.input_tokens = safe_int(usage.get("input_tokens"))
                 self.output_tokens = safe_int(usage.get("output_tokens"))
                 self.cache_read_tokens = safe_int(usage.get("cache_read_input_tokens"))

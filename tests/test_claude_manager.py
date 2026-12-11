@@ -16,8 +16,10 @@ from cli_agents_mcp import runtime
 from cli_agents_mcp.claude import manager as claude_manager_mod
 from cli_agents_mcp.claude.manager import (
     DEFAULT_RESTORE_PROMPT,
+    READ_ONLY_SETTINGS_JSON,
     READ_ONLY_TOOLS,
     ClaudeJobManager,
+    _recover_session_id_from_events_fd,
 )
 from cli_agents_mcp.claude.server import mcp as claude_mcp_server
 
@@ -75,6 +77,16 @@ if mode_env == "slow_fork":
     emit({{"type": "system", "subtype": "init", "session_id": sid, "model": model, "permissionMode": perm}})
     time.sleep(1.2)
     emit({{"type": "result", "subtype": "success", "session_id": sid, "is_error": False, "num_turns": 1, "stop_reason": "end_turn", "result": f"forked:{{prompt.strip()}}"}})
+    sys.exit(0)
+
+if mode_env == "clear_session":
+    sid1 = f"clear-old-{{os.getpid()}}"
+    sid2 = f"clear-new-{{os.getpid()}}"
+    emit({{"type": "system", "subtype": "init", "session_id": sid1, "model": model, "permissionMode": perm}})
+    time.sleep(0.15)
+    emit({{"type": "system", "subtype": "init", "session_id": sid2, "model": model, "permissionMode": perm}})
+    time.sleep(0.6)
+    emit({{"type": "result", "subtype": "success", "session_id": sid2, "is_error": False, "num_turns": 1, "stop_reason": "end_turn", "result": f"cleared:{{sid2}}"}})
     sys.exit(0)
 
 if mode_env == "spawn_bg_and_wait":
@@ -230,7 +242,7 @@ async def test_claude_start_wait_status_resume_fork_and_validation(
             effort="high",
             read_only=True,
             max_budget_usd=2.5,
-            add_dirs=[str(extra_dir)],
+            add_dirs=["../extra"],
             worktree="feat-wt",
         )
         assert h1["job_id"].startswith("claude-")
@@ -260,6 +272,7 @@ async def test_claude_start_wait_status_resume_fork_and_validation(
         ]
         assert argv[argv.index("--permission-mode") + 1] == "plan"
         assert argv[argv.index("--tools") + 1] == READ_ONLY_TOOLS
+        assert argv[argv.index("--settings") + 1] == READ_ONLY_SETTINGS_JSON
         assert "--strict-mcp-config" in argv
         assert argv[argv.index("--effort") + 1] == "high"
         assert argv[argv.index("--max-budget-usd") + 1] == "2.5"
@@ -280,7 +293,7 @@ async def test_claude_start_wait_status_resume_fork_and_validation(
         assert mgr.status(h1["job_id"])["idle_timeout_sec"] == orig_idle
         assert any(j["job_id"] == h1["job_id"] for j in mgr.status()["jobs"])
 
-        # Resume continue preserves read_only & passes --resume
+        # Resume continue preserves read_only (incl. disableAllHooks) & passes --resume without --worktree
         h2 = await mgr.resume(job_id=h1["job_id"], prompt="follow up", mode="continue")
         r2 = await mgr.wait(h2["job_id"])
         assert r2["state"] == "done"
@@ -288,14 +301,18 @@ async def test_claude_start_wait_status_resume_fork_and_validation(
         rec2 = json.loads(record_file.read_text(encoding="utf-8"))
         assert rec2["argv"][rec2["argv"].index("--resume") + 1] == r1["session_id"]
         assert "--strict-mcp-config" in rec2["argv"]
+        assert rec2["argv"][rec2["argv"].index("--settings") + 1] == READ_ONLY_SETTINGS_JSON
         assert rec2["argv"][rec2["argv"].index("--permission-mode") + 1] == "plan"
+        assert "--worktree" not in rec2["argv"]
 
-        # Resume restore defaults prompt
+        # Resume restore defaults prompt & preserves worktree lineage without passing --worktree
         h3 = await mgr.resume(job_id=h2["job_id"], mode="restore")
         r3 = await mgr.wait(h3["job_id"])
         assert r3["final_text"] == f"reply:{DEFAULT_RESTORE_PROMPT}"
+        rec3 = json.loads(record_file.read_text(encoding="utf-8"))
+        assert "--worktree" not in rec3["argv"]
 
-        # Resume fork passes --fork-session, binds new session_id, releases parent lock
+        # Resume fork passes --fork-session AND --worktree (isolated from worktree parent), binds new session_id, releases parent lock
         monkeypatch.setenv("FAKE_CLAUDE_MODE", "slow_fork")
         hf = await mgr.resume(job_id=h3["job_id"], prompt="branch X", mode="fork")
         assert hf["session_id"] is None
@@ -306,6 +323,10 @@ async def test_claude_start_wait_status_resume_fork_and_validation(
             await asyncio.sleep(0.05)
         fork_sid = mgr.status(hf["job_id"])["session_id"]
         assert fork_sid is not None and fork_sid != r1["session_id"]
+        rec_fork = json.loads(record_file.read_text(encoding="utf-8"))
+        assert "--fork-session" in rec_fork["argv"]
+        wt_idx = rec_fork["argv"].index("--worktree")
+        assert wt_idx == len(rec_fork["argv"]) - 1 or rec_fork["argv"][wt_idx + 1].startswith("-")
 
         # Parent session is now free for concurrent continue while fork finishes
         monkeypatch.setenv("FAKE_CLAUDE_MODE", "ok")
@@ -315,6 +336,58 @@ async def test_claude_start_wait_status_resume_fork_and_validation(
         assert rf["state"] == "done"
         assert rf["final_text"] == "forked:branch X"
         assert rf["session_id"] == fork_sid
+
+        # Managed-workstation fallback: when managed-mcp.json exists, skip --strict-mcp-config and use --disallowed-tools mcp__*
+        monkeypatch.setattr(claude_manager_mod, "_has_managed_mcp_config", lambda: True)
+        hm = await mgr.start(prompt="managed ro", cwd=str(work_dir), read_only=True)
+        await mgr.wait(hm["job_id"])
+        rec_m = json.loads(record_file.read_text(encoding="utf-8"))
+        assert "--strict-mcp-config" not in rec_m["argv"]
+        assert rec_m["argv"][rec_m["argv"].index("--disallowed-tools") + 1] == "mcp__*"
+        assert rec_m["argv"][rec_m["argv"].index("--settings") + 1] == READ_ONLY_SETTINGS_JSON
+
+        # Non-worktree writable job: no disableAllHooks, and fork does NOT pass --worktree
+        monkeypatch.setattr(claude_manager_mod, "_has_managed_mcp_config", lambda: False)
+        hw = await mgr.start(prompt="writable", cwd=str(work_dir), no_mcp=False)
+        await mgr.wait(hw["job_id"])
+        rec_w = json.loads(record_file.read_text(encoding="utf-8"))
+        assert "--settings" not in rec_w["argv"]
+        assert "--worktree" not in rec_w["argv"]
+        hw_fork = await mgr.resume(job_id=hw["job_id"], prompt="plain fork", mode="fork")
+        await mgr.wait(hw_fork["job_id"])
+        rec_wf = json.loads(record_file.read_text(encoding="utf-8"))
+        assert "--worktree" not in rec_wf["argv"]
+
+        # Mid-run /clear session_id rotation updates job.session_id, meta.json, locks, and event recovery
+        monkeypatch.setenv("FAKE_CLAUDE_MODE", "clear_session")
+        hc = await mgr.start(prompt="clear me", cwd=str(work_dir))
+        old_sid: str | None = None
+        new_sid: str | None = None
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            cur_sid = mgr.status(hc["job_id"])["session_id"]
+            if cur_sid and cur_sid.startswith("clear-old-"):
+                old_sid = cur_sid
+            if cur_sid and cur_sid.startswith("clear-new-"):
+                new_sid = cur_sid
+                break
+            await asyncio.sleep(0.02)
+        assert new_sid is not None
+        if old_sid is not None:
+            # Old reservation released once rotated; new session reserved while job is running
+            assert mgr._reservations.try_acquire(old_sid) is True
+            mgr._reservations.release(old_sid)
+        assert mgr._reservations.try_acquire(new_sid) is False
+        persisted_mid = json.loads((tmp_path / "state" / hc["job_id"] / "meta.json").read_text(encoding="utf-8"))
+        assert persisted_mid["session_id"] == new_sid
+        rc = await mgr.wait(hc["job_id"])
+        assert rc["state"] == "done"
+        assert rc["session_id"] == new_sid
+        # Event recovery returns the latest rotated session_id
+        with runtime.open_job_dir_fd(mgr._root_ref(), hc["job_id"], "claude") as dfd:
+            assert dfd is not None
+            assert _recover_session_id_from_events_fd(dfd) == new_sid
+        monkeypatch.setenv("FAKE_CLAUDE_MODE", "ok")
     finally:
         await mgr.shutdown()
 

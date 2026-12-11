@@ -7,6 +7,7 @@ import errno
 import json
 import os
 import stat
+import sys
 import time
 import uuid
 from collections import deque
@@ -72,6 +73,11 @@ VALID_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 VALID_PERMISSION_MODES = ("plan", "dontAsk", "acceptEdits", "auto", "bypassPermissions", "manual")
 VALID_RESUME_MODES = ("continue", "restore", "fork")
 READ_ONLY_TOOLS = "Read,Grep,Glob"
+READ_ONLY_SETTINGS_JSON = '{"disableAllHooks":true}'
+MANAGED_MCP_CONFIG_PATHS = (
+    Path("/etc/claude-code/managed-mcp.json"),
+    Path("/Library/Application Support/ClaudeCode/managed-mcp.json"),
+)
 DEFAULT_RESTORE_PROMPT = "Continue from where the previous turn was interrupted."
 SAFE_ENV_MODEL_KEYS = (
     "ANTHROPIC_MODEL",
@@ -87,6 +93,18 @@ CLAUDE_TEXT_NEEDLES = CLAUDE_RESULT_NEEDLES + CLAUDE_ASSISTANT_NEEDLES
 CLAUDE_SUBAGENT_NEEDLES = (b'"parent_tool_use_id":"', b'"parent_tool_use_id": "')
 ACTIVE_OR_ORPHAN_STATES = ("running", "orphaned", "orphaned_unverified")
 _PERMANENT_OPEN_ERRNOS = (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EISDIR, errno.ENXIO)
+
+
+def _has_managed_mcp_config() -> bool:
+    """Return True when an enterprise managed-mcp.json exists (where --strict-mcp-config errors)."""
+    paths = MANAGED_MCP_CONFIG_PATHS if sys.platform == "darwin" else MANAGED_MCP_CONFIG_PATHS[:1]
+    for p in paths:
+        try:
+            if p.is_file():
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _classify_claude_oversized_prefix(prefix: bytes) -> str | None:
@@ -138,14 +156,17 @@ def _recover_session_id_from_events_fd(
         except OSError:
             pass
         raise
+    last_sid: str | None = None
     with fobj:
         for ev in iter_matching_jsonl_file(
             fobj, CLAUDE_SESSION_NEEDLES, max_line_bytes=MAX_REPLAY_MATCH_LINE_BYTES
         ):
             sid = ev.get("session_id")
-            if isinstance(sid, str) and sid:
-                return sanitize_utf8_text(sid)
-    return None
+            if isinstance(sid, str) and sid and (
+                last_sid is None or ev.get("type") in ("system", "result")
+            ):
+                last_sid = sanitize_utf8_text(sid)
+    return last_sid
 
 
 def _recover_text_from_claude_events_open_file(fobj: IO[bytes]) -> tuple[str, bool, bool, bool]:
@@ -348,6 +369,7 @@ class ClaudeJob:
     max_budget_usd: float | None
     add_dirs: list[str] | None
     idle_timeout_sec: int
+    worktree: bool | str = False
     session_id: str | None = None
     parent_job_id: str | None = None
     owner_pid: int = field(default_factory=os.getpid)
@@ -429,6 +451,7 @@ class ClaudeJob:
             "no_mcp": self.no_mcp,
             "max_budget_usd": self.max_budget_usd,
             "add_dirs": self.add_dirs,
+            "worktree": self.worktree,
             "idle_timeout_sec": self.idle_timeout_sec,
             "started_at": self.started_at,
             "last_activity_at": self.last_activity_at,
@@ -841,7 +864,8 @@ class ClaudeJobManager:
             for raw_dir in add_dirs:
                 if not isinstance(raw_dir, str) or not raw_dir.strip():
                     raise ValueError("add_dirs entries must be non-empty directory paths.")
-                resolved = Path(raw_dir).expanduser().resolve()
+                raw_p = Path(raw_dir.strip()).expanduser()
+                resolved = raw_p.resolve() if raw_p.is_absolute() else (cwd_path / raw_p).resolve()
                 if not resolved.is_dir():
                     raise ValueError(f"add_dir does not exist or is not a directory: {raw_dir}")
                 norm_add_dirs.append(str(resolved))
@@ -905,9 +929,14 @@ class ClaudeJobManager:
                     "plan",
                     "--tools",
                     READ_ONLY_TOOLS,
-                    "--strict-mcp-config",
+                    "--settings",
+                    READ_ONLY_SETTINGS_JSON,
                 ]
             )
+            if _has_managed_mcp_config():
+                argv.extend(["--disallowed-tools", "mcp__*"])
+            else:
+                argv.append("--strict-mcp-config")
         else:
             argv.extend(["--permission-mode", permission_mode])
             if tools is not None:
@@ -915,7 +944,10 @@ class ClaudeJobManager:
             if allowed_tools:
                 argv.extend(["--allowedTools", allowed_tools])
             if no_mcp:
-                argv.append("--strict-mcp-config")
+                if _has_managed_mcp_config():
+                    argv.extend(["--disallowed-tools", "mcp__*"])
+                else:
+                    argv.append("--strict-mcp-config")
 
         if add_dirs:
             for d in add_dirs:
@@ -1008,6 +1040,7 @@ class ClaudeJobManager:
             no_mcp=no_mcp,
             max_budget_usd=max_budget_usd,
             add_dirs=norm_add_dirs,
+            worktree=norm_worktree,
             idle_timeout_sec=idle_timeout_sec,
             call_chain_env=call_chain_env,
         )
@@ -1065,6 +1098,11 @@ class ClaudeJobManager:
         eff_add_dirs = (
             [str(d) for d in raw_add_dirs] if isinstance(raw_add_dirs, list) and raw_add_dirs else None
         )
+        prior_worktree = prior.get("worktree", False)
+        fork_worktree = bool(mode == "fork" and prior_worktree)
+        stored_worktree: bool | str = True if fork_worktree else (
+            prior_worktree if isinstance(prior_worktree, (bool, str)) else False
+        )
         eff_idle = (
             idle_timeout_sec
             if idle_timeout_sec is not None
@@ -1080,7 +1118,7 @@ class ClaudeJobManager:
             allowed_tools=eff_allowed_tools,
             max_budget_usd=eff_budget,
             add_dirs=eff_add_dirs,
-            worktree=False,
+            worktree=fork_worktree,
             idle_timeout_sec=eff_idle,
         )
 
@@ -1114,6 +1152,7 @@ class ClaudeJobManager:
                 no_mcp=eff_no_mcp,
                 max_budget_usd=eff_budget,
                 add_dirs=norm_add_dirs,
+                worktree=fork_worktree,
             )
         except BaseException:
             if job_dir_fd is not None:
@@ -1143,6 +1182,7 @@ class ClaudeJobManager:
             no_mcp=eff_no_mcp,
             max_budget_usd=eff_budget,
             add_dirs=norm_add_dirs,
+            worktree=stored_worktree,
             idle_timeout_sec=eff_idle,
             parent_job_id=job_id,
             call_chain_env=call_chain_env,
@@ -1171,6 +1211,7 @@ class ClaudeJobManager:
         max_budget_usd: float | None,
         add_dirs: list[str] | None,
         idle_timeout_sec: int,
+        worktree: bool | str = False,
         parent_job_id: str | None = None,
         call_chain_env: dict[str, str] | None = None,
         initial_reservation_key: str | None = None,
@@ -1216,6 +1257,7 @@ class ClaudeJobManager:
                 no_mcp=no_mcp,
                 max_budget_usd=max_budget_usd,
                 add_dirs=add_dirs,
+                worktree=worktree,
                 idle_timeout_sec=idle_timeout_sec,
                 pid=proc.pid,
                 proc_start_time=proc_start_time,
@@ -1524,12 +1566,22 @@ class ClaudeJobManager:
                         or not initial_reservation_key
                         or discovered_sid != initial_reservation_key
                     )
-                    first_session = bool(discovered_sid and not job.session_id and is_bound_sid)
-                    if first_session and discovered_sid is not None:
+                    session_changed = bool(
+                        discovered_sid and discovered_sid != job.session_id and is_bound_sid
+                    )
+                    if session_changed and discovered_sid is not None:
+                        old_sid = job.session_id
                         job.session_id = discovered_sid
                         if discovered_sid not in reserved_sessions:
                             if self._reservations.try_acquire(discovered_sid):
                                 reserved_sessions.add(discovered_sid)
+                        if (
+                            old_sid
+                            and old_sid != discovered_sid
+                            and old_sid in reserved_sessions
+                        ):
+                            self._reservations.release(old_sid)
+                            reserved_sessions.discard(old_sid)
                         if (
                             release_initial_on_new_session
                             and initial_reservation_key
@@ -1538,9 +1590,9 @@ class ClaudeJobManager:
                         ):
                             self._reservations.release(initial_reservation_key)
                             reserved_sessions.discard(initial_reservation_key)
-                    if first_session or milestone:
+                    if session_changed or milestone:
                         try:
-                            job.persist(force=first_session)
+                            job.persist(force=session_changed)
                         except OSError:
                             pass
                     if milestone:

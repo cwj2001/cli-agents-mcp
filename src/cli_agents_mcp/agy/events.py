@@ -37,8 +37,10 @@ def summarize_agy_tool(tool_name: str, params: dict[str, Any]) -> str:
         "Path",
         "TargetFile",
         "FilePath",
+        "NotebookPath",
         "path",
         "file_path",
+        "notebook_path",
         "AbsolutePath",
         "SearchPath",
         "Query",
@@ -62,7 +64,16 @@ def extract_touched_files_from_agy_tool(tool_name: str, params: dict[str, Any]) 
     if tool_name.lower() not in FILE_MUTATING_TOOLS or not params:
         return []
     found: list[str] = []
-    for key in ("TargetFile", "Path", "FilePath", "path", "file_path", "notebook_path", "AbsolutePath"):
+    for key in (
+        "TargetFile",
+        "Path",
+        "FilePath",
+        "NotebookPath",
+        "path",
+        "file_path",
+        "notebook_path",
+        "AbsolutePath",
+    ):
         val = params.get(key)
         if isinstance(val, str) and val.strip():
             clean = sanitize_utf8_text(val.strip())
@@ -238,11 +249,21 @@ class AgyTelemetry:
                     dur = max(0.0, safe_float(su.get("duration_seconds")))
                     if dur == 0.0 and active is not None:
                         dur = max(0.0, now - active.started_at)
-                    if state == "DONE":
+                    tool_err = tinfo.get("error")
+                    has_tool_error = (
+                        state != "DONE"
+                        or (isinstance(tool_err, str) and bool(tool_err.strip()))
+                        or (not isinstance(tool_err, str) and bool(tool_err))
+                    )
+                    if not has_tool_error:
                         for p in extract_touched_files_from_agy_tool(tool_name, params):
                             self._record_touched(p)
                     self.phase = "processing_tool_result" if not self.active_tools else self.phase
-                    status_label = "ok" if state == "DONE" else state.lower()
+                    status_label = (
+                        ("error" if state == "DONE" else state.lower())
+                        if has_tool_error
+                        else "ok"
+                    )
                     label = f"tool_end {tool_name} ({status_label}, {dur:.1f}s)"
                     self._record_event(elapsed, label)
                     return label
@@ -282,11 +303,24 @@ class AgyTelemetry:
                 parsed_denied: list[str] = []
                 for item in denied[:10]:
                     if isinstance(item, dict):
-                        act = item.get("action") or item.get("tool") or item.get("permission") or ""
-                        reason = item.get("reason") or item.get("message") or ""
-                        piece = sanitize_utf8_text(
-                            f"{act}: {reason}".strip(": ") if (act or reason) else str(item)
-                        )
+                        act = str(
+                            item.get("action") or item.get("tool") or item.get("permission") or ""
+                        ).strip()
+                        disp = str(item.get("display_name") or "").strip()
+                        reason = str(item.get("reason") or item.get("message") or "").strip()
+                        parts: list[str] = []
+                        if act:
+                            parts.append(act)
+                        if disp and disp != act:
+                            parts.append(disp)
+                        if reason and reason not in parts:
+                            parts.append(reason)
+                        if parts:
+                            head = f"{parts[0]}: {parts[1]}" if len(parts) >= 2 else parts[0]
+                            raw_piece = f"{head} ({parts[2]})" if len(parts) >= 3 else head
+                        else:
+                            raw_piece = str(item)
+                        piece = sanitize_utf8_text(raw_piece)
                     else:
                         piece = sanitize_utf8_text(str(item))
                     if piece:

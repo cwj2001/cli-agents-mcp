@@ -72,7 +72,7 @@ elif "MODE=ERROR_STATUS_EXIT0" in prompt:
     sys.exit(0)
 elif "MODE=DENIED_PLAN" in prompt:
     emit({{"event": "step_update", "step_update": {{"conversation_id": conv_id, "step_index": 1, "state": "ERROR", "step_type": "tool", "tool_name": "run_command", "duration_seconds": 0.1, "tool_info": {{"name": "run_command", "parameters": {{"CommandLine": "touch x"}}}}}}}})
-    emit({{"event": "result", "result": {{"conversation_id": conv_id, "status": "SUCCESS", "response": "Cannot edit in plan mode.", "num_turns": 1, "usage": {{"input_tokens": 20, "output_tokens": 5, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 25}}, "denied_actions": [{{"action": "command", "reason": "headless auto-deny"}}]}}}})
+    emit({{"event": "result", "result": {{"conversation_id": conv_id, "status": "SUCCESS", "response": "Cannot edit in read-only mode.", "num_turns": 1, "usage": {{"input_tokens": 20, "output_tokens": 5, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 25}}, "denied_actions": [{{"action": "command", "display_name": "touch x", "reason": "headless auto-deny"}}]}}}})
     sys.exit(0)
 elif "MODE=OVERSIZED_FINAL_RECOVERABLE" in prompt:
     emit({{"event": "step_update", "step_update": {{"conversation_id": conv_id, "step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "EARLY_PROGRESS"}}}})
@@ -162,23 +162,27 @@ async def test_agy_start_resume_restore_flags_validation_and_recursion_guard(
         reader_eof_grace_sec=0.25,
     )
 
-    # 1. Start with read_only=True -> --mode plan (NEVER --disable-slash-commands!), effort, sandbox, add_dirs
+    # 1. Start with read_only=True -> strict session-only --settings deny rules + --sandbox (NO --mode, NO --disable-slash-commands!)
     started = await mgr.start(
         prompt="audit module",
         cwd=str(repo),
         model="gemini-4-neon-high",
         effort="low",
         read_only=True,
-        sandbox=True,
+        sandbox=False,
         add_dirs=[str(extra_dir)],
     )
+    assert started["mode"] == "default"
+    assert started["sandbox"] is True
     job_dir = state / started["job_id"]
     assert stat.S_IMODE(job_dir.stat().st_mode) == 0o700
     res = await mgr.wait(started["job_id"])
     assert res["state"] == "done"
     assert res["conversation_id"] == "conv-new-001"
     assert res["touched_files"] == ["out.py"]
-    assert "--input-format stream-json --output-format stream-json --mode plan" in res["final_text"]
+    assert "--input-format stream-json --output-format stream-json --print-timeout 0s" in res["final_text"]
+    assert f"--settings {agy_manager_mod.READ_ONLY_SETTINGS_JSON}" in res["final_text"]
+    assert "--mode " not in res["final_text"]
     assert "--disable-slash-commands" not in res["final_text"]
     assert "--dangerously-skip-permissions" not in res["final_text"]
     assert "--model gemini-4-neon-high" in res["final_text"]
@@ -186,29 +190,94 @@ async def test_agy_start_resume_restore_flags_validation_and_recursion_guard(
     assert "--sandbox" in res["final_text"]
     assert f"--add-dir {extra_dir.resolve()}" in res["final_text"]
 
+    ro_cfg = json.loads(agy_manager_mod.READ_ONLY_SETTINGS_JSON)
+    assert ro_cfg == {
+        "agentMode": "",
+        "toolPermission": "request-review",
+        "artifactReviewPolicy": "asks-for-review",
+        "allowNonWorkspaceAccess": False,
+        "enableTerminalSandbox": True,
+        "permissions": {
+            "allow": [],
+            "deny": [
+                "write_file(*)",
+                "command(*)",
+                "mcp(*)",
+                "execute_url(*)",
+                "download_url(*)",
+            ],
+        },
+    }
+
     # wait() must NOT mutate idle_timeout_sec after job has already finished
     orig_idle = mgr._jobs[started["job_id"]].idle_timeout_sec
     await mgr.wait(started["job_id"], idle_timeout_sec=12)
     assert mgr._jobs[started["job_id"]].idle_timeout_sec == orig_idle
 
-    # 2. Resume continue & restore
+    # 2. Resume continue & restore preserve strict read_only --settings + --sandbox
     cont = await mgr.resume(job_id=started["job_id"], prompt="follow up", mode="continue", effort="high")
+    assert cont["mode"] == "default"
+    assert cont["sandbox"] is True
     cont_res = await mgr.wait(cont["job_id"])
     assert cont_res["state"] == "done"
     assert "--resume conv-new-001" in cont_res["final_text"]
-    assert "--mode plan" in cont_res["final_text"]
+    assert f"--settings {agy_manager_mod.READ_ONLY_SETTINGS_JSON}" in cont_res["final_text"]
+    assert "--sandbox" in cont_res["final_text"]
+    assert "--mode " not in cont_res["final_text"]
     assert "--effort high" in cont_res["final_text"]
 
     rest = await mgr.resume(job_id=started["job_id"], mode="restore")
     rest_res = await mgr.wait(rest["job_id"])
     assert rest_res["state"] == "done"
     assert "Continue from where the previous turn was interrupted." in rest_res["final_text"]
+    assert f"--settings {agy_manager_mod.READ_ONLY_SETTINGS_JSON}" in rest_res["final_text"]
 
-    # 3. Denied actions in plan mode surfaced cleanly
+    # Non-read-only start/resume uses --mode (or default agentMode="") and NEVER injects read-only deny settings
+    rw = await mgr.start(prompt="implement fix", cwd=str(repo), read_only=False, mode="accept-edits")
+    rw_res = await mgr.wait(rw["job_id"])
+    assert rw_res["state"] == "done"
+    assert "--mode accept-edits" in rw_res["final_text"]
+    assert "--settings" not in rw_res["final_text"]
+    assert "--sandbox" not in rw_res["final_text"]
+
+    rw_def = await mgr.start(prompt="default mode run", cwd=str(repo), read_only=False, mode="default")
+    rw_def_res = await mgr.wait(rw_def["job_id"])
+    assert rw_def_res["state"] == "done"
+    assert f"--settings {agy_manager_mod.DEFAULT_MODE_SETTINGS_JSON}" in rw_def_res["final_text"]
+    assert "--mode " not in rw_def_res["final_text"]
+
+    # Legacy disk meta.json with read_only=True, mode="plan" resumes cleanly under strict read-only settings
+    legacy_ro_id = "agy-aabbccdd11112222"
+    (state / legacy_ro_id).mkdir(parents=True)
+    (state / legacy_ro_id / "meta.json").write_text(
+        json.dumps(
+            {
+                "job_id": legacy_ro_id,
+                "conversation_id": "conv-legacy-ro",
+                "kind": "run",
+                "state": "done",
+                "terminated": True,
+                "cwd": str(repo),
+                "mode": "plan",
+                "read_only": True,
+                "sandbox": False,
+                "telemetry": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    leg_cont = await mgr.resume(job_id=legacy_ro_id, prompt="recheck")
+    leg_res = await mgr.wait(leg_cont["job_id"])
+    assert leg_res["state"] == "done"
+    assert "--resume conv-legacy-ro" in leg_res["final_text"]
+    assert f"--settings {agy_manager_mod.READ_ONLY_SETTINGS_JSON}" in leg_res["final_text"]
+    assert "--sandbox" in leg_res["final_text"]
+
+    # 3. Denied actions in read-only mode preserve action + display_name + reason cleanly
     den = await mgr.start(prompt="MODE=DENIED_PLAN", cwd=str(repo), read_only=True)
     den_res = await mgr.wait(den["job_id"])
     assert den_res["state"] == "done"
-    assert den_res.get("denied_actions") == ["command: headless auto-deny"]
+    assert den_res.get("denied_actions") == ["command: touch x (headless auto-deny)"]
 
     # 4. Result status != SUCCESS on exit 0 marks job failed
     err0 = await mgr.start(prompt="MODE=ERROR_STATUS_EXIT0", cwd=str(repo))

@@ -227,3 +227,104 @@ def test_agy_error_result_denied_actions_and_sanitization() -> None:
     assert "conv_\ufffdbad" in encoded
     assert snap["usage"]["total_tokens"] == 0
     assert snap["denied_actions"] == ["command: headless auto-deny"]
+
+
+def test_agy_done_tool_with_error_notebook_path_and_denied_display_name() -> None:
+    tel = AgyTelemetry()
+
+    # 1. state == "DONE" with non-empty tool_info.error must report error and NOT add touched_files
+    m_err = tel.apply_event(
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 1,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "edit_file",
+                "duration_seconds": 0.2,
+                "tool_info": {
+                    "name": "edit_file",
+                    "parameters": {"Path": "/repo/failed_edit.py"},
+                    "error": "Target not found",
+                },
+            },
+        },
+        now=10.0,
+        started_at=0.0,
+    )
+    assert m_err == "tool_end edit_file (error, 0.2s)"
+    assert tel.touched_files == []
+
+    # Whitespace-only error is treated as no error
+    m_nb_start = tel.apply_event(
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 2,
+                "state": "ACTIVE",
+                "step_type": "tool",
+                "tool_name": "notebook_edit",
+                "tool_info": {
+                    "name": "notebook_edit",
+                    "parameters": {"NotebookPath": "/repo/analysis.ipynb"},
+                },
+            },
+        },
+        now=11.0,
+        started_at=0.0,
+    )
+    assert m_nb_start == "tool_start notebook_edit: /repo/analysis.ipynb"
+
+    m_nb_done = tel.apply_event(
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 2,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "notebook_edit",
+                "duration_seconds": 0.4,
+                "tool_info": {
+                    "name": "notebook_edit",
+                    "parameters": {"NotebookPath": "/repo/analysis.ipynb"},
+                    "error": "   ",
+                },
+            },
+        },
+        now=11.4,
+        started_at=0.0,
+    )
+    assert m_nb_done == "tool_end notebook_edit (ok, 0.4s)"
+    assert tel.touched_files == ["/repo/analysis.ipynb"]
+
+    # 2. denied_actions preserves both action and display_name (plus optional reason)
+    tel.apply_event(
+        {
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-den",
+                "status": "SUCCESS",
+                "response": "Blocked.",
+                "num_turns": 1,
+                "denied_actions": [
+                    {"action": "command", "display_name": "rm -rf /tmp/x"},
+                    {
+                        "action": "write_file",
+                        "display_name": "/repo/secret.txt",
+                        "reason": "denied by policy",
+                    },
+                    {"display_name": "mcp: github/delete_repo"},
+                    {"action": "command", "display_name": "command", "reason": "auto-deny"},
+                ],
+            },
+        },
+        now=12.0,
+        started_at=0.0,
+    )
+    assert tel.denied_actions == [
+        "command: rm -rf /tmp/x",
+        "write_file: /repo/secret.txt (denied by policy)",
+        "mcp: github/delete_repo",
+        "command: auto-deny",
+    ]
+
