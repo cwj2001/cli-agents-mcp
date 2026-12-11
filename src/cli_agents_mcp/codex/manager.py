@@ -452,6 +452,7 @@ class CodexJob:
             "events_path": str(self.events_path),
             "events_ident": list(self.events_ident) if self.events_ident is not None else None,
             "answer_unrecoverable": self.answer_unrecoverable,
+            "replay_read_failed": self.replay_read_failed,
             "final_text_path": str(self.final_text_path),
         }
 
@@ -1662,7 +1663,7 @@ class CodexJobManager:
                         job.error = job.error or f"Warning: failed to write final.txt ({exc})"
 
             if job.state == "running":
-                if unrecovered_oversized and exit_code == 0:
+                if unrecovered_oversized and exit_code == 0 and job.telemetry.phase != "failed":
                     job.state = "failed"
                     job.error = (
                         f"Final assistant response exceeded replay limit ({MAX_REPLAY_MATCH_LINE_BYTES} bytes) "
@@ -1914,43 +1915,37 @@ class CodexJobManager:
             finally:
                 if progress_cb is not None and progress_cb in job.progress_callbacks:
                     job.progress_callbacks.remove(progress_cb)
+            self._maybe_retry_terminal_persist(job)
+            meta = job.to_meta()
+            final_text = job.telemetry.final_text
+            source: Path | None = None
+            if job.final_text_saved:
+                source = verify_path_matches_ident(job.final_text_ident, job.final_text_path)
+            elif job.spool_complete:
+                source = verify_path_matches_ident(job.events_ident, job.events_path)
             if (
                 job.replay_read_failed
-                and not job.telemetry.final_text
+                and not final_text
                 and not job.answer_unrecoverable
                 and job.events_ident is not None
             ):
                 rec, sk_ov, r_err, r_transient, r_ident = await self._recover_events_async(
                     job.job_id, job=job, expected_ident=job.events_ident
                 )
-                if r_transient:
-                    pass
-                elif r_err or sk_ov:
-                    job.replay_read_failed = False
-                    job.answer_unrecoverable = True
-                    job.persisted_terminal = False
-                elif r_ident is not None:
-                    job.replay_read_failed = False
-                    if rec:
-                        job.telemetry.final_text = sanitize_utf8_text(rec).strip()
-                        job.final_text_saved = False
-                    if job.exit_code == 0 and job.state == "failed":
-                        if job.telemetry.phase != "failed":
-                            job.state = "done"
-                            job.error = None
-                        else:
-                            reason = job.telemetry.error_message or " | ".join(list(job.stderr_tail)[-3:])
-                            job.error = f"codex exited with code {job.exit_code}" + (
-                                f": {reason}" if reason else ""
-                            )
-                    job.persisted_terminal = False
-            self._maybe_retry_terminal_persist(job)
-            source: Path | None = None
-            if job.final_text_saved:
-                source = verify_path_matches_ident(job.final_text_ident, job.final_text_path)
-            elif job.spool_complete:
-                source = verify_path_matches_ident(job.events_ident, job.events_path)
-            return self._format_terminal_result(job.to_meta(), job.telemetry.final_text, source)
+                if not r_transient and not r_err and not sk_ov and r_ident is not None and rec:
+                    cleaned = sanitize_utf8_text(rec).strip()
+                    if cleaned:
+                        final_text = cleaned
+                        source = verify_path_matches_ident(r_ident, job.events_path)
+                        if (
+                            meta.get("exit_code") == 0
+                            and meta.get("state") == "failed"
+                            and meta.get("telemetry", {}).get("phase") != "failed"
+                        ):
+                            meta = dict(meta)
+                            meta["state"] = "done"
+                            meta["error"] = None
+            return self._format_terminal_result(meta, final_text, source)
 
         meta = self._load_job_meta(job_id)
         if meta is None:
@@ -1980,10 +1975,10 @@ class CodexJobManager:
                     source_path = verify_artifact_path_matches_fd(dir_fd, "final.txt", job_dir / "final.txt")
         if not final_text and not meta.get("answer_unrecoverable"):
             expected_ev_ident = _parse_events_ident(meta)
-            ev_text, skipped_oversized, replay_read_err, _, read_ident = (
+            ev_text, skipped_oversized, replay_read_err, replay_transient_err, read_ident = (
                 await self._recover_events_async(job_id, expected_ident=expected_ev_ident)
             )
-            if replay_read_err or skipped_oversized:
+            if replay_transient_err or replay_read_err or skipped_oversized:
                 meta = dict(meta)
                 meta["state"] = "failed"
                 meta["error"] = (
@@ -1996,7 +1991,19 @@ class CodexJobManager:
             elif ev_text:
                 final_text = sanitize_utf8_text(ev_text).strip()
                 source_path = verify_path_matches_ident(read_ident, job_dir / "events.jsonl")
-            else:
+                if (
+                    meta.get("replay_read_failed")
+                    and expected_ev_ident is not None
+                    and read_ident is not None
+                    and final_text
+                    and meta.get("exit_code") == 0
+                    and meta.get("state") == "failed"
+                    and meta.get("telemetry", {}).get("phase") != "failed"
+                ):
+                    meta = dict(meta)
+                    meta["state"] = "done"
+                    meta["error"] = None
+            elif not meta.get("replay_read_failed"):
                 # Minimal read-only fallback for legacy job directories containing last_message.txt
                 with open_job_dir_fd(self._root_ref(), job_id, "codex") as dir_fd:
                     if dir_fd is not None:

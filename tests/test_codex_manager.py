@@ -130,9 +130,6 @@ elif "MODE=ECHO_CALL_CHAIN" in prompt:
         + "|MAX_DEPTH="
         + os.environ.get("CLI_AGENTS_MCP_MAX_DEPTH", "")
     )
-elif "MODE=EMPTY_OK" in prompt:
-    emit({{"type": "turn.completed", "usage": {{"input_tokens": 10, "output_tokens": 0}}}})
-    sys.exit(0)
 elif "MODE=EXIT0_TURN_FAILED_OVERSIZED" in prompt:
     final = "FAILED_TURN_BIG:" + ("F" * 3500)
     emit({{"type": "item.completed", "item": {{"id": "m1", "type": "agent_message", "text": final}}}})
@@ -1261,12 +1258,14 @@ async def test_round12_codex_terminated_reconcile_same_server_eio_retry_and_malf
     assert mgr._jobs[j_eio["job_id"]].replay_read_failed is True
 
     monkeypatch.setattr(codex_manager_mod, "_recover_text_from_codex_events_open_file", orig_of)
+    meta_before = (state / j_eio["job_id"] / "meta.json").read_text(encoding="utf-8")
     r_ok = await mgr.wait(j_eio["job_id"])
     assert r_ok["state"] == "done"
     assert r_ok.get("error") is None
     assert r_ok["final_text"].startswith("CODEX_RECOVERED_BIG:")
-    assert (state / j_eio["job_id"] / "final.txt").read_text(encoding="utf-8").startswith("CODEX_RECOVERED_BIG:")
-    assert json.loads((state / j_eio["job_id"] / "meta.json").read_text())["state"] == "done"
+    assert not (state / j_eio["job_id"] / "final.txt").exists()
+    assert (state / j_eio["job_id"] / "meta.json").read_text(encoding="utf-8") == meta_before
+    assert json.loads(meta_before)["replay_read_failed"] is True
     monkeypatch.undo()
 
     # 2. [R12 #2] Dead owner + dead child group with terminated=False reconciles terminated=True on disk cancel()
@@ -1331,7 +1330,7 @@ async def test_round12_codex_terminated_reconcile_same_server_eio_retry_and_malf
 
 
 @pytest.mark.asyncio
-async def test_round13_codex_replay_retry_phase_failed_eviction_empty_and_emfile(
+async def test_round13_codex_readonly_replay_recovery_phase_eviction_replace_truncate_and_emfile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake = _make_fake_codex(tmp_path)
@@ -1350,8 +1349,8 @@ async def test_round13_codex_replay_retry_phase_failed_eviction_empty_and_emfile
             pass
         return "", False, True
 
-    # 1. [R13 #1] replay_read_failed never holds job_dir_fd or blocks cache eviction,
-    #    and disk replay recovers cleanly once EIO clears!
+    # 1. Evicted & restarted disk wait() restores state="done" + recovered text identically to cached wait(),
+    #    with zero retained FDs and zero disk writes!
     monkeypatch.setattr(codex_manager_mod, "_recover_text_from_codex_events_open_file", transient_eio_of)
     j1 = await mgr.start(prompt="MODE=OVERSIZED_FINAL_RECOVERABLE", cwd=str(repo))
     r1 = await mgr.wait(j1["job_id"])
@@ -1359,56 +1358,94 @@ async def test_round13_codex_replay_retry_phase_failed_eviction_empty_and_emfile
     await asyncio.sleep(0.05)
     assert mgr._jobs[j1["job_id"]].replay_read_failed is True
     assert mgr._jobs[j1["job_id"]].job_dir_fd is None
+    meta1_before = (state / j1["job_id"] / "meta.json").read_text(encoding="utf-8")
+    assert json.loads(meta1_before)["replay_read_failed"] is True
 
     monkeypatch.setattr(codex_manager_mod, "_recover_text_from_codex_events_open_file", orig_of)
+    r1_cached = await mgr.wait(j1["job_id"])
+    assert r1_cached["state"] == "done"
+    assert r1_cached.get("error") is None
+    assert r1_cached["final_text"].startswith("CODEX_RECOVERED_BIG:")
+
     for i in range(2):
         jn = await mgr.start(prompt=f"normal job to evict j1 {i}", cwd=str(repo))
         await mgr.wait(jn["job_id"])
     assert j1["job_id"] not in mgr._jobs
-    r1_disk = await mgr.wait(j1["job_id"])
-    assert r1_disk["final_text"].startswith("CODEX_RECOVERED_BIG:")
 
-    # 2. [R13 #2] Codex exit_code==0 with turn.failed (telemetry.phase=="failed") + transient EIO:
-    #    retry recovers & saves final.txt, keeps state="failed", and restores turn.failed error!
+    r1_evicted = await mgr.wait(j1["job_id"])
+    assert r1_evicted["state"] == "done"
+    assert r1_evicted.get("error") is None
+    assert r1_evicted["final_text"] == r1_cached["final_text"]
+
+    fresh = CodexJobManager(state_dir=state, codex_bin=str(fake))
+    r1_fresh = await fresh.wait(j1["job_id"])
+    assert r1_fresh["state"] == "done"
+    assert r1_fresh.get("error") is None
+    assert r1_fresh["final_text"] == r1_cached["final_text"]
+    assert not (state / j1["job_id"] / "final.txt").exists()
+    assert (state / j1["job_id"] / "meta.json").read_text(encoding="utf-8") == meta1_before
+
+    # 2. Codex exit_code==0 with turn.failed (telemetry.phase=="failed") + transient EIO:
+    #    both cached & fresh/disk wait() return recovered text while keeping state="failed" & turn.failed error!
     monkeypatch.setattr(codex_manager_mod, "MAX_CACHED_TERMINAL_JOBS", 16)
     monkeypatch.setattr(codex_manager_mod, "_recover_text_from_codex_events_open_file", transient_eio_of)
     j_pf = await mgr.start(prompt="MODE=EXIT0_TURN_FAILED_OVERSIZED", cwd=str(repo))
     r_pf_eio = await mgr.wait(j_pf["job_id"])
     assert r_pf_eio["state"] == "failed"
     assert r_pf_eio["final_text"] == ""
+    assert "codex exited with code 0: upstream turn failed despite exit 0" in (r_pf_eio.get("error") or "")
     assert mgr._jobs[j_pf["job_id"]].telemetry.phase == "failed"
     assert mgr._jobs[j_pf["job_id"]].replay_read_failed is True
+    pf_meta_before = (state / j_pf["job_id"] / "meta.json").read_text(encoding="utf-8")
 
     monkeypatch.setattr(codex_manager_mod, "_recover_text_from_codex_events_open_file", orig_of)
-    r_pf_ok = await mgr.wait(j_pf["job_id"])
-    assert r_pf_ok["state"] == "failed"
-    assert "codex exited with code 0: upstream turn failed despite exit 0" in (r_pf_ok.get("error") or "")
-    assert r_pf_ok["final_text"].startswith("FAILED_TURN_BIG:")
-    assert (state / j_pf["job_id"] / "final.txt").read_text(encoding="utf-8").startswith("FAILED_TURN_BIG:")
-    pf_meta = json.loads((state / j_pf["job_id"] / "meta.json").read_text())
-    assert pf_meta["state"] == "failed"
-    assert "upstream turn failed despite exit 0" in (pf_meta.get("error") or "")
+    for label_res in (await mgr.wait(j_pf["job_id"]), await fresh.wait(j_pf["job_id"])):
+        assert label_res["state"] == "failed"
+        assert "codex exited with code 0: upstream turn failed despite exit 0" in (label_res.get("error") or "")
+        assert label_res["final_text"].startswith("FAILED_TURN_BIG:")
+    assert not (state / j_pf["job_id"] / "final.txt").exists()
+    assert (state / j_pf["job_id"] / "meta.json").read_text(encoding="utf-8") == pf_meta_before
 
-    # 3. [R13 #3] Successful empty replay on retry clears replay_read_failed, restores state="done",
-    #    clears transient replay error, and re-persists meta.json!
+    # 3. Replaced job dir is NEVER written to during wait() retry (zero decoy mutation, decoy rejected)!
     monkeypatch.setattr(codex_manager_mod, "_recover_text_from_codex_events_open_file", transient_eio_of)
-    j_empty = await mgr.start(prompt="MODE=EMPTY_OK", cwd=str(repo))
-    r_empty_fail = await mgr.wait(j_empty["job_id"])
-    assert r_empty_fail["state"] == "failed"
-    assert mgr._jobs[j_empty["job_id"]].replay_read_failed is True
+    j_rep = await mgr.start(prompt="MODE=OVERSIZED_FINAL_RECOVERABLE", cwd=str(repo))
+    assert (await mgr.wait(j_rep["job_id"]))["state"] == "failed"
+    await asyncio.sleep(0.05)
+    assert mgr._jobs[j_rep["job_id"]].job_dir_fd is None
+
+    orig_rep_dir = state / j_rep["job_id"]
+    moved_rep_dir = tmp_path / "moved_rep_codex"
+    orig_rep_dir.rename(moved_rep_dir)
+    orig_rep_dir.mkdir()
+    (orig_rep_dir / "events.jsonl").write_text(
+        json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "DECOY_TEXT"}}) + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(codex_manager_mod, "_recover_text_from_codex_events_open_file", orig_of)
+    r_rep = await mgr.wait(j_rep["job_id"])
+    assert r_rep["state"] == "failed"
+    assert r_rep["final_text"] == ""
+    assert sorted(p.name for p in orig_rep_dir.iterdir()) == ["events.jsonl"]
+
+    # 4. In-place truncated empty spool NEVER turns a lost oversized answer into state="done"!
+    monkeypatch.setattr(codex_manager_mod, "_recover_text_from_codex_events_open_file", transient_eio_of)
+    j_trunc = await mgr.start(prompt="MODE=OVERSIZED_FINAL_RECOVERABLE", cwd=str(repo))
+    r_trunc_init = await mgr.wait(j_trunc["job_id"])
+    assert r_trunc_init["state"] == "failed"
+    trunc_meta_before = (state / j_trunc["job_id"] / "meta.json").read_text(encoding="utf-8")
+    with open(state / j_trunc["job_id"] / "events.jsonl", "r+b") as tf:
+        tf.truncate(0)
 
     monkeypatch.setattr(codex_manager_mod, "_recover_text_from_codex_events_open_file", orig_of)
-    r_empty_ok = await mgr.wait(j_empty["job_id"])
-    assert r_empty_ok["state"] == "done"
-    assert r_empty_ok.get("error") is None
-    assert r_empty_ok["final_text"] == ""
-    assert mgr._jobs[j_empty["job_id"]].replay_read_failed is False
-    empty_meta = json.loads((state / j_empty["job_id"] / "meta.json").read_text())
-    assert empty_meta["state"] == "done"
-    assert empty_meta["error"] is None
+    for label_res in (await mgr.wait(j_trunc["job_id"]), await fresh.wait(j_trunc["job_id"])):
+        assert label_res["state"] == "failed"
+        assert label_res["final_text"] == ""
+        assert label_res.get("error") == r_trunc_init.get("error")
+    assert not (state / j_trunc["job_id"] / "final.txt").exists()
+    assert (state / j_trunc["job_id"] / "meta.json").read_text(encoding="utf-8") == trunc_meta_before
 
-    # 4. [R13 #4] Transient EMFILE when opening events.jsonl keeps replay_read_failed=True,
-    #    never sets answer_unrecoverable=True, and recovers once EMFILE clears!
+    # 5. Transient EMFILE when opening events.jsonl keeps replay_read_failed=True,
+    #    never sets answer_unrecoverable=True, and recovers read-only once EMFILE clears!
     real_os_open = codex_manager_mod.os.open
     fail_emfile = [True]
 
@@ -1434,8 +1471,8 @@ async def test_round13_codex_replay_retry_phase_failed_eviction_empty_and_emfile
     assert r_em_ok["state"] == "done"
     assert r_em_ok.get("error") is None
     assert r_em_ok["final_text"].startswith("CODEX_RECOVERED_BIG:")
-    assert (state / j_em["job_id"] / "final.txt").read_text(encoding="utf-8").startswith("CODEX_RECOVERED_BIG:")
-    assert json.loads((state / j_em["job_id"] / "meta.json").read_text())["state"] == "done"
+    assert not (state / j_em["job_id"] / "final.txt").exists()
 
     monkeypatch.undo()
+    await fresh.shutdown()
     await mgr.shutdown()

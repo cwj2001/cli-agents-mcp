@@ -435,6 +435,7 @@ class OmpJob:
             "events_path": str(self.events_path),
             "events_ident": list(self.events_ident) if self.events_ident is not None else None,
             "answer_unrecoverable": self.answer_unrecoverable,
+            "replay_read_failed": self.replay_read_failed,
             "final_text_path": str(self.final_text_path),
         }
 
@@ -2116,37 +2117,38 @@ class OmpJobManager:
             finally:
                 if progress_cb is not None and progress_cb in job.progress_callbacks:
                     job.progress_callbacks.remove(progress_cb)
+            self._maybe_retry_terminal_persist(job)
+            meta = job.to_meta()
+            final_text = job.telemetry.final_text
+            source: Path | None = None
+            if job.final_text_saved:
+                source = verify_path_matches_ident(job.final_text_ident, job.final_text_path)
+            elif job.spool_complete:
+                source = verify_path_matches_ident(job.events_ident, job.events_path)
             if (
                 job.replay_read_failed
-                and not job.telemetry.final_text
+                and not final_text
                 and not job.answer_unrecoverable
                 and job.events_ident is not None
             ):
                 rec, sk_msg, sk_ae, r_err, r_transient, r_ident = await self._recover_events_async(
                     job.job_id, job=job, expected_ident=job.events_ident
                 )
-                if r_transient:
-                    pass
-                elif r_err or sk_msg or (sk_ae and not rec):
-                    job.replay_read_failed = False
-                    job.answer_unrecoverable = True
-                    job.persisted_terminal = False
-                elif r_ident is not None:
-                    job.replay_read_failed = False
-                    if rec:
-                        job.telemetry.final_text = sanitize_utf8_text(rec)
-                        job.final_text_saved = False
-                    if job.exit_code == 0 and job.state == "failed":
-                        job.state = "done"
-                        job.error = None
-                    job.persisted_terminal = False
-            self._maybe_retry_terminal_persist(job)
-            source: Path | None = None
-            if job.final_text_saved:
-                source = verify_path_matches_ident(job.final_text_ident, job.final_text_path)
-            elif job.spool_complete:
-                source = verify_path_matches_ident(job.events_ident, job.events_path)
-            return self._format_terminal_result(job.to_meta(), job.telemetry.final_text, source)
+                if (
+                    not r_transient
+                    and not r_err
+                    and not sk_msg
+                    and not (sk_ae and not rec)
+                    and r_ident is not None
+                    and rec
+                ):
+                    final_text = sanitize_utf8_text(rec)
+                    source = verify_path_matches_ident(r_ident, job.events_path)
+                    if meta.get("exit_code") == 0 and meta.get("state") == "failed":
+                        meta = dict(meta)
+                        meta["state"] = "done"
+                        meta["error"] = None
+            return self._format_terminal_result(meta, final_text, source)
 
         meta = self._load_job_meta(job_id)
         if meta is None:
@@ -2176,10 +2178,15 @@ class OmpJobManager:
                     source_path = verify_artifact_path_matches_fd(dir_fd, "final.txt", job_dir / "final.txt")
         if not final_text and not meta.get("answer_unrecoverable"):
             expected_ev_ident = parse_events_ident(meta.get("events_ident"))
-            recovered, skipped_msg, skipped_agent_end, replay_read_err, _, read_ident = (
+            recovered, skipped_msg, skipped_agent_end, replay_read_err, replay_transient_err, read_ident = (
                 await self._recover_events_async(job_id, expected_ident=expected_ev_ident)
             )
-            if replay_read_err or skipped_msg or (skipped_agent_end and not recovered):
+            if (
+                replay_transient_err
+                or replay_read_err
+                or skipped_msg
+                or (skipped_agent_end and not recovered)
+            ):
                 meta = dict(meta)
                 meta["state"] = "failed"
                 meta["error"] = (
@@ -2190,8 +2197,18 @@ class OmpJobManager:
                 final_text = ""
                 source_path = None
             elif recovered:
-                final_text = recovered
+                final_text = sanitize_utf8_text(recovered)
                 source_path = verify_path_matches_ident(read_ident, job_dir / "events.jsonl")
+                if (
+                    meta.get("replay_read_failed")
+                    and expected_ev_ident is not None
+                    and read_ident is not None
+                    and meta.get("exit_code") == 0
+                    and meta.get("state") == "failed"
+                ):
+                    meta = dict(meta)
+                    meta["state"] = "done"
+                    meta["error"] = None
         return self._format_terminal_result(meta, final_text, source_path)
 
     def status(self, job_id: str | None = None) -> dict[str, Any]:
