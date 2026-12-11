@@ -290,7 +290,12 @@ elif "MODE=CONTENT_FIRST_TOOLRESULT_EXCEEDS_REPLAY" in prompt:
     emit({{"type": "turn_end"}})
     sys.exit(0)
 elif "MODE=ECHO_CALL_CHAIN" in prompt:
-    final = "CALL_CHAIN=" + os.environ.get("CLI_AGENTS_MCP_CALL_CHAIN", "")
+    final = (
+        "CALL_CHAIN="
+        + os.environ.get("CLI_AGENTS_MCP_CALL_CHAIN", "")
+        + "|MAX_DEPTH="
+        + os.environ.get("CLI_AGENTS_MCP_MAX_DEPTH", "")
+    )
 elif "MODE=COST_LIMIT" in prompt:
     sys.exit(3)
 elif "MODE=FAIL" in prompt:
@@ -2406,7 +2411,7 @@ async def test_round10_recursion_guard_and_omp_micro_fixes(
     j_cc = await mgr.start(prompt="MODE=ECHO_CALL_CHAIN", cwd=str(tmp_path))
     cc_res = await mgr.wait(j_cc["job_id"])
     assert cc_res["state"] == "done"
-    assert cc_res["final_text"] == "CALL_CHAIN=codex,omp"
+    assert cc_res["final_text"] == "CALL_CHAIN=codex,omp|MAX_DEPTH="
 
     monkeypatch.setenv(CALL_CHAIN_ENV_VAR, "omp")
     with pytest.raises(ValueError, match="Recursive CLI invocation blocked"):
@@ -2505,4 +2510,148 @@ async def test_round10_recursion_guard_and_omp_micro_fixes(
     assert close_job.active_replays == 0
     assert close_job.job_dir_fd is None  # Closed immediately by _mark_thread_done!
 
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_round11_omp_ancestor_guard_transient_eio_and_disk_cancel_terminated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+
+    # 1. [R11 #1] Real subprocess test: parent sets CALL_CHAIN=codex + MAX_DEPTH=1, spawns child with STRIPPED env!
+    child_code = (
+        "import json, os\n"
+        "from cli_agents_mcp.runtime import guard_and_extend_call_chain\n"
+        "assert 'CLI_AGENTS_MCP_CALL_CHAIN' not in os.environ\n"
+        "assert 'CLI_AGENTS_MCP_MAX_DEPTH' not in os.environ\n"
+        "out = {}\n"
+        "try:\n"
+        "    guard_and_extend_call_chain('codex')\n"
+        "except ValueError as e:\n"
+        "    out['cycle_err'] = str(e)\n"
+        "try:\n"
+        "    guard_and_extend_call_chain('omp')\n"
+        "except ValueError as e:\n"
+        "    out['depth_err'] = str(e)\n"
+        "print(json.dumps(out))\n"
+    )
+    parent_code = (
+        "import os, subprocess, sys; "
+        "stripped = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'PYTHONPATH': os.environ['PYTHONPATH']}; "
+        f"p = subprocess.run([sys.executable, '-c', {child_code!r}], env=stripped, capture_output=True, text=True, check=True); "
+        "sys.stdout.write(p.stdout)"
+    )
+    p_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PYTHONPATH": src_dir,
+        CALL_CHAIN_ENV_VAR: "codex",
+        MAX_DEPTH_ENV_VAR: "1",
+    }
+    proc1 = subprocess.run(
+        [sys.executable, "-c", parent_code], env=p_env, capture_output=True, text=True, check=True, timeout=10
+    )
+    res1 = json.loads(proc1.stdout)
+    assert "Recursive CLI invocation blocked" in res1.get("cycle_err", "")
+    assert "Nested CLI call depth limit exceeded" in res1.get("depth_err", "")
+
+    # Stripped child inherits CALL_CHAIN=codex + MAX_DEPTH=3 and propagates BOTH!
+    child_code_prop = (
+        "import json, os; "
+        "from cli_agents_mcp.runtime import guard_call_chain_env; "
+        "assert 'CLI_AGENTS_MCP_CALL_CHAIN' not in os.environ; "
+        "assert 'CLI_AGENTS_MCP_MAX_DEPTH' not in os.environ; "
+        "print(json.dumps(guard_call_chain_env('omp')))"
+    )
+    parent_code_prop = (
+        "import os, subprocess, sys; "
+        "stripped = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'PYTHONPATH': os.environ['PYTHONPATH']}; "
+        f"p = subprocess.run([sys.executable, '-c', {child_code_prop!r}], env=stripped, capture_output=True, text=True, check=True); "
+        "sys.stdout.write(p.stdout)"
+    )
+    p_env_prop = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PYTHONPATH": src_dir,
+        CALL_CHAIN_ENV_VAR: "codex",
+        MAX_DEPTH_ENV_VAR: "3",
+    }
+    proc2 = subprocess.run(
+        [sys.executable, "-c", parent_code_prop], env=p_env_prop, capture_output=True, text=True, check=True, timeout=10
+    )
+    res2 = json.loads(proc2.stdout)
+    assert res2 == {CALL_CHAIN_ENV_VAR: "codex,omp", MAX_DEPTH_ENV_VAR: "3"}
+
+    fake = _make_fake_omp(tmp_path)
+    state = tmp_path / "r11_omp_state"
+    mgr = OmpJobManager(state_dir=state, omp_bin=str(fake), cancel_grace_sec=0.3)
+
+    # Child CLI launched by OmpJobManager receives propagated MAX_DEPTH too
+    monkeypatch.setenv(CALL_CHAIN_ENV_VAR, "codex")
+    monkeypatch.setenv(MAX_DEPTH_ENV_VAR, "3")
+    j_prop = await mgr.start(prompt="MODE=ECHO_CALL_CHAIN", cwd=str(tmp_path))
+    prop_res = await mgr.wait(j_prop["job_id"])
+    assert prop_res["final_text"] == "CALL_CHAIN=codex,omp|MAX_DEPTH=3"
+    monkeypatch.delenv(CALL_CHAIN_ENV_VAR, raising=False)
+    monkeypatch.delenv(MAX_DEPTH_ENV_VAR, raising=False)
+
+    # 2. [R11 #2] Transient EIO during live replay marks run failed & clears stale text,
+    #    but does NOT set answer_unrecoverable=True -> fresh manager recovers once EIO clears!
+    monkeypatch.setattr(omp_manager_mod, "DEFAULT_STREAM_LIMIT", 2048)
+    monkeypatch.setattr(omp_manager_mod, "MAX_REPLAY_MATCH_LINE_BYTES", 8192)
+    orig_of = omp_manager_mod._recover_text_from_omp_events_open_file
+
+    def transient_eio_of(fobj):
+        with fobj:
+            pass
+        return "", False, False, True
+
+    monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", transient_eio_of)
+    j_eio = await mgr.start(prompt="MODE=OVERSIZED_FINAL_RECOVERABLE", cwd=str(tmp_path))
+    eio_res = await mgr.wait(j_eio["job_id"])
+    assert eio_res["state"] == "failed"
+    assert eio_res["final_text"] == ""
+    assert not (state / j_eio["job_id"] / "final.txt").exists()
+    eio_meta = json.loads((state / j_eio["job_id"] / "meta.json").read_text())
+    assert eio_meta.get("answer_unrecoverable") is False
+
+    # Once transient EIO clears, fresh manager recovers the intact spool!
+    monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", orig_of)
+    fresh = OmpJobManager(state_dir=state, omp_bin=str(fake))
+    rec_res = await fresh.wait(j_eio["job_id"])
+    assert rec_res["final_text"].startswith("RECOVERED_BIG:")
+
+    # 3. [R11 #4] Disk-backed cancel() includes "terminated" for finished, legacy, and peer-running jobs
+    c_done = await fresh.cancel(j_prop["job_id"])
+    assert c_done["state"] == "done"
+    assert c_done["terminated"] is True
+
+    leg_done_id = "omp-deadbeef11112222"
+    (state / leg_done_id).mkdir(parents=True)
+    (state / leg_done_id / "meta.json").write_text(
+        json.dumps({"job_id": leg_done_id, "session_id": "s1", "state": "done", "cwd": str(tmp_path)}),
+        encoding="utf-8",
+    )
+    assert (await fresh.cancel(leg_done_id))["terminated"] is True
+
+    peer_run_id = "omp-deadbeef33334444"
+    (state / peer_run_id).mkdir(parents=True)
+    (state / peer_run_id / "meta.json").write_text(
+        json.dumps(
+            {
+                "job_id": peer_run_id,
+                "session_id": "s2",
+                "state": "running",
+                "terminated": False,
+                "owner_pid": os.getpid(),
+                "owner_start_time": get_proc_start_time(os.getpid()),
+                "cwd": str(tmp_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    c_run = await fresh.cancel(peer_run_id)
+    assert c_run["state"] == "running"
+    assert c_run["terminated"] is False
+
+    await fresh.shutdown()
     await mgr.shutdown()

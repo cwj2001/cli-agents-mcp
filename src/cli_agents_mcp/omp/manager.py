@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import IO, Any
 
 from ..runtime import (
-    CALL_CHAIN_ENV_VAR,
     DEFAULT_IDLE_TIMEOUT_SEC,
     DEFAULT_STREAM_LIMIT,
     FINAL_TEXT_INLINE_LIMIT,
@@ -41,7 +40,7 @@ from ..runtime import (
     find_verified_group_pids,
     force_kill_pgid_sync,
     get_proc_start_time,
-    guard_and_extend_call_chain,
+    guard_call_chain_env,
     has_linux_proc,
     has_live_group_members,
     is_same_process,
@@ -677,15 +676,15 @@ class OmpJobManager:
         omp_bin: str,
         *,
         job_id: str | None = None,
-        call_chain: str | None = None,
+        call_chain_env: dict[str, str] | None = None,
     ) -> dict[str, str]:
         extra: dict[str, str] = {}
         if job_id:
             extra[JOB_ENV_VAR] = job_id
             if self._state_id:
                 extra[STATE_ENV_VAR] = self._state_id
-        if call_chain:
-            extra[CALL_CHAIN_ENV_VAR] = call_chain
+        if call_chain_env:
+            extra.update(call_chain_env)
         return build_child_env(binary_bin_dirs(omp_bin), extra_env=extra or None)
 
     def _evict_old_terminal_jobs(self) -> None:
@@ -1009,7 +1008,7 @@ class OmpJobManager:
         """Spawn a non-blocking omp job and return its handle immediately."""
         if self._shutting_down:
             raise RuntimeError("OmpJobManager is shutting down; refusing new jobs.")
-        next_call_chain = guard_and_extend_call_chain("omp")
+        call_chain_env = guard_call_chain_env("omp")
         if not prompt or not prompt.strip():
             raise ValueError("prompt must be non-empty.")
         cwd_path = self._validate_common(
@@ -1088,7 +1087,7 @@ class OmpJobManager:
             profile=profile,
             add_dirs=norm_add_dirs,
             idle_timeout_sec=idle_timeout_sec,
-            call_chain=next_call_chain,
+            call_chain_env=call_chain_env,
         )
 
     async def resume(
@@ -1105,7 +1104,7 @@ class OmpJobManager:
         """Continue or recover a prior omp session via non-interactive `--resume`."""
         if self._shutting_down:
             raise RuntimeError("OmpJobManager is shutting down; refusing resume.")
-        next_call_chain = guard_and_extend_call_chain("omp")
+        call_chain_env = guard_call_chain_env("omp")
         if mode not in ("continue", "restore"):
             raise ValueError("mode must be 'continue' or 'restore'.")
         if mode == "continue" and (not prompt or not prompt.strip()):
@@ -1225,7 +1224,7 @@ class OmpJobManager:
             add_dirs=eff_add_dirs,
             idle_timeout_sec=eff_idle,
             parent_job_id=job_id,
-            call_chain=next_call_chain,
+            call_chain_env=call_chain_env,
         )
 
     async def _launch_job(
@@ -1252,7 +1251,7 @@ class OmpJobManager:
         add_dirs: list[str] | None,
         idle_timeout_sec: int,
         parent_job_id: str | None = None,
-        call_chain: str | None = None,
+        call_chain_env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         self._inflight_launches += 1
         self._launches_drained.clear()
@@ -1272,7 +1271,7 @@ class OmpJobManager:
                     stdin=asyncio.subprocess.PIPE if prompt is not None else asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
-                    env=self._child_env(omp_bin, job_id=job_id, call_chain=call_chain),
+                    env=self._child_env(omp_bin, job_id=job_id, call_chain_env=call_chain_env),
                     start_new_session=True,
                     pass_fds=pass_fds,
                     limit=DEFAULT_STREAM_LIMIT,
@@ -1685,12 +1684,14 @@ class OmpJobManager:
             # If live final_text was already captured from assistant message_end and ONLY
             # agent_end overflowed (e.g. bulky tool messages), preserve live final_text!
             unrecovered_oversized = False
+            permanently_unrecoverable = False
             has_live_text = bool(job.telemetry.final_text)
             if not job.spool_complete and (
                 oversized_msg_after_final_text
                 or (oversized_agent_end_after_final_text and not has_live_text)
             ):
                 unrecovered_oversized = True
+                permanently_unrecoverable = True
                 job.telemetry.final_text = ""
             else:
                 need_replay = (not has_live_text) or (
@@ -1699,7 +1700,7 @@ class OmpJobManager:
                 )
                 if need_replay:
                     if job.events_ident is not None:
-                        recovered, skipped_msg, skipped_agent_end, replay_read_err, _ = (
+                        recovered, skipped_msg, skipped_agent_end, replay_read_err, read_ident = (
                             await self._recover_events_async(
                                 job.job_id,
                                 job=job,
@@ -1708,30 +1709,42 @@ class OmpJobManager:
                             )
                         )
                     else:
-                        recovered, skipped_msg, skipped_agent_end, replay_read_err = (
+                        recovered, skipped_msg, skipped_agent_end, replay_read_err, read_ident = (
                             "",
                             False,
                             False,
                             oversized_msg_after_final_text
                             or (oversized_agent_end_after_final_text and not has_live_text),
+                            None,
                         )
                     if oversized_msg_after_final_text and (
                         replay_read_err or skipped_msg or not recovered
                     ):
                         unrecovered_oversized = True
+                        permanently_unrecoverable = (
+                            skipped_msg
+                            or (not replay_read_err and not recovered)
+                            or (replay_read_err and read_ident is None)
+                        )
                         job.telemetry.final_text = ""
                     elif oversized_agent_end_after_final_text and not has_live_text and (
                         replay_read_err or skipped_agent_end or not recovered
                     ):
                         unrecovered_oversized = True
+                        permanently_unrecoverable = (
+                            skipped_agent_end
+                            or (not replay_read_err and not recovered)
+                            or (replay_read_err and read_ident is None)
+                        )
                         job.telemetry.final_text = ""
                     elif replay_read_err and not has_live_text:
                         unrecovered_oversized = True
+                        permanently_unrecoverable = read_ident is None
                         job.telemetry.final_text = ""
                     elif recovered and not replay_read_err:
                         job.telemetry.final_text = recovered
 
-            if unrecovered_oversized:
+            if permanently_unrecoverable:
                 job.answer_unrecoverable = True
 
             if job.telemetry.final_text and not unrecovered_oversized:
@@ -2284,9 +2297,16 @@ class OmpJobManager:
                 finally:
                     if task.done():
                         self._orphan_cancel_tasks.pop(job_id, None)
+            term_val = meta.get("terminated")
+            is_terminated = (
+                bool(term_val)
+                if term_val is not None
+                else (meta.get("state") in TERMINAL_STATES)
+            )
             return {
                 "job_id": job_id,
                 "state": meta["state"],
+                "terminated": is_terminated,
                 "message": "Job is not running in this server instance.",
             }
 

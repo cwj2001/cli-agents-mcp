@@ -124,7 +124,12 @@ elif "MODE=OVERSIZED_AGENT_QUOTING_MCP_TOOL" in prompt:
     emit({{"type": "turn.completed", "usage": {{"input_tokens": 100, "output_tokens": 20}}}})
     sys.exit(0)
 elif "MODE=ECHO_CALL_CHAIN" in prompt:
-    final = "CODEX_CHAIN=" + os.environ.get("CLI_AGENTS_MCP_CALL_CHAIN", "")
+    final = (
+        "CODEX_CHAIN="
+        + os.environ.get("CLI_AGENTS_MCP_CALL_CHAIN", "")
+        + "|MAX_DEPTH="
+        + os.environ.get("CLI_AGENTS_MCP_MAX_DEPTH", "")
+    )
 elif is_review:
     final = "REVIEW_OK|ARGV:" + " ".join(args) + "|PROMPT:" + prompt
 elif is_resume:
@@ -1054,7 +1059,7 @@ async def test_round10_codex_recursion_guard_unrecoverable_and_oversized_guard(
     j_cc = await mgr.start(prompt="MODE=ECHO_CALL_CHAIN", cwd=str(repo))
     cc_res = await mgr.wait(j_cc["job_id"])
     assert cc_res["state"] == "done"
-    assert cc_res["final_text"] == "CODEX_CHAIN=omp,codex"
+    assert cc_res["final_text"] == "CODEX_CHAIN=omp,codex|MAX_DEPTH="
 
     monkeypatch.setenv(CALL_CHAIN_ENV_VAR, "codex")
     with pytest.raises(ValueError, match="Recursive CLI invocation blocked"):
@@ -1110,4 +1115,109 @@ async def test_round10_codex_recursion_guard_unrecoverable_and_oversized_guard(
     assert cl_job.active_replays == 0
     assert cl_job.job_dir_fd is None
 
+    await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_round11_codex_transient_eio_thread_id_ident_and_disk_cancel_terminated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _make_fake_codex(tmp_path)
+    repo = tmp_path / "repo_r11"
+    repo.mkdir()
+    state = tmp_path / "state_r11"
+    mgr = CodexJobManager(state_dir=state, codex_bin=str(fake), cancel_grace_sec=0.3)
+
+    # 1. [R11 #1] MAX_DEPTH propagates into Codex child env alongside CALL_CHAIN
+    monkeypatch.setenv(CALL_CHAIN_ENV_VAR, "omp")
+    monkeypatch.setenv(MAX_DEPTH_ENV_VAR, "4")
+    j_prop = await mgr.start(prompt="MODE=ECHO_CALL_CHAIN", cwd=str(repo))
+    prop_res = await mgr.wait(j_prop["job_id"])
+    assert prop_res["final_text"] == "CODEX_CHAIN=omp,codex|MAX_DEPTH=4"
+    monkeypatch.delenv(CALL_CHAIN_ENV_VAR, raising=False)
+    monkeypatch.delenv(MAX_DEPTH_ENV_VAR, raising=False)
+
+    # 2. [R11 #2] Transient EIO during live replay does NOT persist answer_unrecoverable=True
+    monkeypatch.setattr(codex_manager_mod, "DEFAULT_STREAM_LIMIT", 2048)
+    monkeypatch.setattr(codex_manager_mod, "MAX_REPLAY_MATCH_LINE_BYTES", 8192)
+    orig_of = codex_manager_mod._recover_text_from_codex_events_open_file
+
+    def transient_eio_of(fobj):
+        with fobj:
+            pass
+        return "", False, True
+
+    monkeypatch.setattr(codex_manager_mod, "_recover_text_from_codex_events_open_file", transient_eio_of)
+    j_eio = await mgr.start(prompt="MODE=OVERSIZED_FINAL_RECOVERABLE", cwd=str(repo))
+    eio_res = await mgr.wait(j_eio["job_id"])
+    assert eio_res["state"] == "failed"
+    assert eio_res["final_text"] == ""
+    assert json.loads((state / j_eio["job_id"] / "meta.json").read_text()).get("answer_unrecoverable") is False
+
+    monkeypatch.setattr(codex_manager_mod, "_recover_text_from_codex_events_open_file", orig_of)
+    fresh = CodexJobManager(state_dir=state, codex_bin=str(fake))
+    rec_res = await fresh.wait(j_eio["job_id"])
+    assert rec_res["final_text"].startswith("CODEX_RECOVERED_BIG:")
+
+    # 3. [R11 #3] _recover_thread_id_from_events_fd verifies events_ident and rejects rotated decoy events.jsonl
+    rot_tid_id = "codex-deadbeef77889900"
+    rot_dir = state / rot_tid_id
+    rot_dir.mkdir(parents=True)
+    orig_ev = rot_dir / "events.jsonl"
+    orig_ev.write_text("", encoding="utf-8")
+    orig_st = orig_ev.stat()
+    orig_ev.rename(rot_dir / "events.jsonl.orig")
+    (rot_dir / "events.jsonl").write_text(
+        json.dumps({"type": "thread.started", "thread_id": "tid-decoy-hijack"}) + "\n",
+        encoding="utf-8",
+    )
+    (rot_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "job_id": rot_tid_id,
+                "thread_id": None,
+                "kind": "exec",
+                "state": "failed",
+                "terminated": True,
+                "events_ident": [orig_st.st_dev, orig_st.st_ino],
+                "cwd": str(repo),
+                "sandbox": "read-only",
+                "telemetry": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="no recorded Codex thread_id"):
+        await fresh.resume(job_id=rot_tid_id, prompt="do not hijack")
+    assert fresh._find_active_job_for_thread("tid-decoy-hijack") is None
+
+    # 4. [R11 #4] Disk-backed cancel() includes "terminated" for finished and peer-running jobs
+    c_done = await fresh.cancel(j_prop["job_id"])
+    assert c_done["state"] == "done"
+    assert c_done["terminated"] is True
+
+    peer_run_id = "codex-deadbeef55556666"
+    (state / peer_run_id).mkdir(parents=True)
+    (state / peer_run_id / "meta.json").write_text(
+        json.dumps(
+            {
+                "job_id": peer_run_id,
+                "thread_id": "tid-peer-run",
+                "kind": "exec",
+                "state": "running",
+                "terminated": False,
+                "owner_pid": os.getpid(),
+                "owner_start_time": get_proc_start_time(os.getpid()),
+                "cwd": str(repo),
+                "sandbox": "read-only",
+                "telemetry": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    c_run = await fresh.cancel(peer_run_id)
+    assert c_run["state"] == "running"
+    assert c_run["terminated"] is False
+
+    await fresh.shutdown()
     await mgr.shutdown()

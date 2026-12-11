@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import IO, Any
 
 from ..runtime import (
-    CALL_CHAIN_ENV_VAR,
     DEFAULT_IDLE_TIMEOUT_SEC,
     DEFAULT_STREAM_LIMIT,
     FINAL_TEXT_INLINE_LIMIT,
@@ -42,7 +41,7 @@ from ..runtime import (
     find_verified_group_pids,
     force_kill_pgid_sync,
     get_proc_start_time,
-    guard_and_extend_call_chain,
+    guard_call_chain_env,
     has_linux_proc,
     has_live_group_members,
     is_same_process,
@@ -122,11 +121,41 @@ def _codex_replay_header_matches(header: bytes) -> bool:
     return not any(ex in scope for ex in CODEX_NON_AGENT_ITEM_NEEDLES)
 
 
-def _recover_thread_id_from_events_fd(dir_fd: int) -> str | None:
+def _parse_events_ident(meta: dict[str, Any]) -> tuple[int, int] | None:
+    raw = meta.get("events_ident")
+    if (
+        isinstance(raw, list)
+        and len(raw) == 2
+        and isinstance(raw[0], int)
+        and not isinstance(raw[0], bool)
+        and isinstance(raw[1], int)
+        and not isinstance(raw[1], bool)
+    ):
+        return (raw[0], raw[1])
+    return None
+
+
+def _recover_thread_id_from_events_fd(
+    dir_fd: int,
+    *,
+    expected_ident: tuple[int, int] | None = None,
+) -> str | None:
     """Recover thread_id from events.jsonl inside a validated job dir_fd in bounded memory."""
     fd = open_regular_read_fd(dir_fd, "events.jsonl")
     if fd is None:
         return None
+    if expected_ident is not None:
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != expected_ident:
+                os.close(fd)
+                return None
+        except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return None
     try:
         fobj = os.fdopen(fd, "rb")
     except BaseException:
@@ -610,7 +639,9 @@ class CodexJobManager:
             if not tid:
                 with open_job_dir_fd(self._root_ref(), jid, "codex") as dir_fd:
                     if dir_fd is not None:
-                        tid = _recover_thread_id_from_events_fd(dir_fd)
+                        tid = _recover_thread_id_from_events_fd(
+                            dir_fd, expected_ident=_parse_events_ident(meta)
+                        )
             if str(tid or "") == thread_id:
                 return jid, str(meta.get("state"))
         return None
@@ -631,15 +662,15 @@ class CodexJobManager:
         codex_bin: str,
         *,
         job_id: str | None = None,
-        call_chain: str | None = None,
+        call_chain_env: dict[str, str] | None = None,
     ) -> dict[str, str]:
         extra: dict[str, str] = {}
         if job_id:
             extra[JOB_ENV_VAR] = job_id
             if self._state_id:
                 extra[STATE_ENV_VAR] = self._state_id
-        if call_chain:
-            extra[CALL_CHAIN_ENV_VAR] = call_chain
+        if call_chain_env:
+            extra.update(call_chain_env)
         return build_child_env(binary_bin_dirs(codex_bin), extra_env=extra or None)
 
     def _evict_old_terminal_jobs(self) -> None:
@@ -778,7 +809,7 @@ class CodexJobManager:
         """Spawn a non-blocking `codex exec --json` job and return its handle immediately."""
         if self._shutting_down:
             raise RuntimeError("CodexJobManager is shutting down; refusing new jobs.")
-        next_call_chain = guard_and_extend_call_chain("codex")
+        call_chain_env = guard_call_chain_env("codex")
         if not prompt or not prompt.strip():
             raise ValueError("prompt must be non-empty.")
         cwd_path, resolved_schema = self._validate_common(
@@ -844,7 +875,7 @@ class CodexJobManager:
             sandbox=sandbox,
             profile=profile,
             idle_timeout_sec=idle_timeout_sec,
-            call_chain=next_call_chain,
+            call_chain_env=call_chain_env,
         )
 
     async def review(
@@ -863,7 +894,7 @@ class CodexJobManager:
         """Run a non-blocking read-only `codex exec review` job."""
         if self._shutting_down:
             raise RuntimeError("CodexJobManager is shutting down; refusing new jobs.")
-        next_call_chain = guard_and_extend_call_chain("codex")
+        call_chain_env = guard_call_chain_env("codex")
         cwd_path, _ = self._validate_common(
             cwd=cwd,
             reasoning_effort=reasoning_effort,
@@ -932,7 +963,7 @@ class CodexJobManager:
             sandbox="read-only",
             profile=profile,
             idle_timeout_sec=idle_timeout_sec,
-            call_chain=next_call_chain,
+            call_chain_env=call_chain_env,
         )
 
     async def resume(
@@ -947,7 +978,7 @@ class CodexJobManager:
         """Continue a prior Codex thread (`codex exec resume <thread_id>`) with a follow-up prompt."""
         if self._shutting_down:
             raise RuntimeError("CodexJobManager is shutting down; refusing resume.")
-        next_call_chain = guard_and_extend_call_chain("codex")
+        call_chain_env = guard_call_chain_env("codex")
         if not prompt or not prompt.strip():
             raise ValueError("prompt must be non-empty for codex_resume.")
         validate_job_id(job_id, "codex")
@@ -963,7 +994,9 @@ class CodexJobManager:
         if not thread_id:
             with open_job_dir_fd(self._root_ref(), job_id, "codex") as dir_fd:
                 if dir_fd is not None:
-                    thread_id = _recover_thread_id_from_events_fd(dir_fd)
+                    thread_id = _recover_thread_id_from_events_fd(
+                        dir_fd, expected_ident=_parse_events_ident(prior)
+                    )
         if not thread_id:
             raise ValueError(f"Job '{job_id}' has no recorded Codex thread_id to resume.")
         tid_str = str(thread_id)
@@ -1047,7 +1080,7 @@ class CodexJobManager:
             idle_timeout_sec=eff_idle,
             parent_job_id=job_id,
             thread_id=tid_str,
-            call_chain=next_call_chain,
+            call_chain_env=call_chain_env,
         )
 
     async def _launch_job(
@@ -1068,7 +1101,7 @@ class CodexJobManager:
         idle_timeout_sec: int,
         parent_job_id: str | None = None,
         thread_id: str | None = None,
-        call_chain: str | None = None,
+        call_chain_env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         self._inflight_launches += 1
         self._launches_drained.clear()
@@ -1084,7 +1117,7 @@ class CodexJobManager:
                 stdin=asyncio.subprocess.PIPE if prompt is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=self._child_env(codex_bin, job_id=job_id, call_chain=call_chain),
+                env=self._child_env(codex_bin, job_id=job_id, call_chain_env=call_chain_env),
                 start_new_session=True,
                 limit=DEFAULT_STREAM_LIMIT,
             )
@@ -1483,15 +1516,17 @@ class CodexJobManager:
             job.terminated = group_gone
 
             unrecovered_oversized = False
+            permanently_unrecoverable = False
             streamed = job.telemetry.final_text
             if oversized_after_final_text and not job.spool_complete:
                 unrecovered_oversized = True
+                permanently_unrecoverable = True
                 job.telemetry.final_text = ""
             else:
                 need_replay = (not streamed) or (oversized_after_final_text and job.spool_complete)
                 if need_replay:
                     if job.events_ident is not None:
-                        recovered, skipped_oversized, replay_read_err, _ = (
+                        recovered, skipped_oversized, replay_read_err, read_ident = (
                             await self._recover_events_async(
                                 job.job_id,
                                 job=job,
@@ -1500,23 +1535,30 @@ class CodexJobManager:
                             )
                         )
                     else:
-                        recovered, skipped_oversized, replay_read_err = (
+                        recovered, skipped_oversized, replay_read_err, read_ident = (
                             "",
                             False,
                             oversized_after_final_text,
+                            None,
                         )
                     if oversized_after_final_text and (
                         replay_read_err or skipped_oversized or not recovered
                     ):
                         unrecovered_oversized = True
+                        permanently_unrecoverable = (
+                            skipped_oversized
+                            or (not replay_read_err and not recovered)
+                            or (replay_read_err and read_ident is None)
+                        )
                         job.telemetry.final_text = ""
                     elif replay_read_err and not streamed:
                         unrecovered_oversized = True
+                        permanently_unrecoverable = read_ident is None
                         job.telemetry.final_text = ""
                     elif recovered and not replay_read_err:
                         job.telemetry.final_text = recovered
 
-            if unrecovered_oversized:
+            if permanently_unrecoverable:
                 job.answer_unrecoverable = True
 
             if job.telemetry.final_text and not unrecovered_oversized:
@@ -1825,15 +1867,7 @@ class CodexJobManager:
                 if final_text:
                     source_path = verify_artifact_path_matches_fd(dir_fd, "final.txt", job_dir / "final.txt")
         if not final_text and not meta.get("answer_unrecoverable"):
-            raw_ev_ident = meta.get("events_ident")
-            expected_ev_ident: tuple[int, int] | None = (
-                (int(raw_ev_ident[0]), int(raw_ev_ident[1]))
-                if isinstance(raw_ev_ident, list)
-                and len(raw_ev_ident) == 2
-                and isinstance(raw_ev_ident[0], int)
-                and isinstance(raw_ev_ident[1], int)
-                else None
-            )
+            expected_ev_ident = _parse_events_ident(meta)
             ev_text, skipped_oversized, replay_read_err, read_ident = (
                 await self._recover_events_async(job_id, expected_ident=expected_ev_ident)
             )
@@ -2079,9 +2113,16 @@ class CodexJobManager:
                 finally:
                     if task.done():
                         self._orphan_cancel_tasks.pop(job_id, None)
+            term_val = meta.get("terminated")
+            is_terminated = (
+                bool(term_val)
+                if term_val is not None
+                else (meta.get("state") in TERMINAL_STATES)
+            )
             return {
                 "job_id": job_id,
                 "state": meta["state"],
+                "terminated": is_terminated,
                 "message": "Job is not running in this server instance.",
             }
 

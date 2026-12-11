@@ -82,24 +82,77 @@ def safe_float(value: Any, default: float = 0.0) -> float:
     return out if math.isfinite(out) else default
 
 
-def guard_and_extend_call_chain(
-    cli_name: str, env: Mapping[str, str] | None = None
-) -> str:
-    """Block direct/indirect recursive CLI cycles and excessive nesting; return extended call chain."""
-    source = os.environ if env is None else env
-    token = cli_name.strip().lower()
-    raw_chain = str(source.get(CALL_CHAIN_ENV_VAR, "") or "")
-    chain = [part.strip().lower() for part in raw_chain.split(",") if part.strip()]
+def _read_linux_proc_env_vars(pid: int, keys: tuple[str, ...]) -> dict[str, str]:
+    """Read selected environment variables from /proc/<pid>/environ on Linux."""
+    found: dict[str, str] = {}
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return found
+    prefixes = tuple((k, f"{k}=".encode("ascii")) for k in keys)
+    for entry in raw.split(b"\x00"):
+        for key, prefix in prefixes:
+            if key not in found and entry.startswith(prefix):
+                found[key] = entry[len(prefix) :].decode("utf-8", errors="replace")
+    return found
 
-    raw_max = source.get(MAX_DEPTH_ENV_VAR)
-    max_depth = DEFAULT_MAX_CALL_DEPTH
-    if raw_max is not None and str(raw_max).strip() != "":
-        try:
-            parsed = int(str(raw_max).strip())
-            if parsed >= 0:
-                max_depth = parsed
-        except ValueError:
-            pass
+
+def _parse_nonneg_int(raw: str | None) -> int | None:
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        val = int(str(raw).strip())
+        return val if val >= 0 else None
+    except ValueError:
+        return None
+
+
+def _inherit_call_chain_vars() -> tuple[str, int | None]:
+    """Read CALL_CHAIN and MAX_DEPTH from os.environ, walking Linux /proc ancestors if stripped."""
+    raw_chain = str(os.environ.get(CALL_CHAIN_ENV_VAR, "") or "")
+    parsed_max = _parse_nonneg_int(os.environ.get(MAX_DEPTH_ENV_VAR))
+    if (not raw_chain.strip() or parsed_max is None) and has_linux_proc():
+        seen: set[int] = set()
+        cur_pid = os.getpid()
+        for _ in range(16):
+            info = _read_linux_proc_stat(cur_pid)
+            if info is None:
+                break
+            ppid = info[1]
+            if ppid <= 1 or ppid in seen:
+                break
+            seen.add(ppid)
+            anc = _read_linux_proc_env_vars(ppid, (CALL_CHAIN_ENV_VAR, MAX_DEPTH_ENV_VAR))
+            if not raw_chain.strip() and anc.get(CALL_CHAIN_ENV_VAR, "").strip():
+                raw_chain = anc[CALL_CHAIN_ENV_VAR]
+            if parsed_max is None:
+                anc_max = _parse_nonneg_int(anc.get(MAX_DEPTH_ENV_VAR))
+                if anc_max is not None:
+                    parsed_max = anc_max
+            if raw_chain.strip() and parsed_max is not None:
+                break
+            cur_pid = ppid
+    return raw_chain, parsed_max
+
+
+def guard_call_chain_env(
+    cli_name: str, env: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """Block direct/indirect recursive CLI cycles and excessive nesting; return child env overrides.
+
+    When `env is None`, reads os.environ and falls back to walking Linux /proc/<ppid>/environ
+    ancestors (up to 16 hops) so stripped MCP client environments (e.g. rmcp-client / stdio_client)
+    cannot bypass the recursion guard. Propagates both CALL_CHAIN and explicit/inherited MAX_DEPTH.
+    """
+    token = cli_name.strip().lower()
+    if env is None:
+        raw_chain, explicit_max = _inherit_call_chain_vars()
+    else:
+        raw_chain = str(env.get(CALL_CHAIN_ENV_VAR, "") or "")
+        explicit_max = _parse_nonneg_int(env.get(MAX_DEPTH_ENV_VAR))
+
+    chain = [part.strip().lower() for part in raw_chain.split(",") if part.strip()]
+    max_depth = explicit_max if explicit_max is not None else DEFAULT_MAX_CALL_DEPTH
 
     if token in chain:
         raise ValueError(
@@ -111,7 +164,17 @@ def guard_and_extend_call_chain(
             f"Nested CLI call depth limit exceeded "
             f"({len(chain)} >= {MAX_DEPTH_ENV_VAR}={max_depth}; chain='{raw_chain}')."
         )
-    return ",".join([*chain, token])
+    out = {CALL_CHAIN_ENV_VAR: ",".join([*chain, token])}
+    if explicit_max is not None:
+        out[MAX_DEPTH_ENV_VAR] = str(explicit_max)
+    return out
+
+
+def guard_and_extend_call_chain(
+    cli_name: str, env: Mapping[str, str] | None = None
+) -> str:
+    """Block direct/indirect recursive CLI cycles and excessive nesting; return extended call chain."""
+    return guard_call_chain_env(cli_name, env=env)[CALL_CHAIN_ENV_VAR]
 
 
 def _abspath_no_symlink(raw: str | Path) -> Path:
