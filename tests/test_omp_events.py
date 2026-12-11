@@ -1,0 +1,145 @@
+"""Unit tests for omp JSONL event parsing and telemetry reduction."""
+
+from __future__ import annotations
+
+from cli_agents_mcp.omp.events import RECENT_EVENT_LIMIT, OmpTelemetry, summarize_tool_args
+
+
+def test_full_event_lifecycle_and_strips_thinking_blobs() -> None:
+    tel = OmpTelemetry()
+    t0 = 1000.0
+
+    assert tel.apply_event({"type": "session", "id": "sid-1", "cwd": "/tmp"}, t0 + 0.1, t0) is None
+    assert tel.session_id == "sid-1"
+    assert tel.apply_event({"type": "agent_start"}, t0 + 0.2, t0) == "agent_start"
+    assert tel.apply_event({"type": "turn_start"}, t0 + 0.3, t0) == "turn 1 started"
+
+    tel.apply_event(
+        {
+            "type": "message_start",
+            "message": {"role": "assistant", "provider": "openai-codex", "model": "gpt-6.2-sol"},
+        },
+        t0 + 0.4,
+        t0,
+    )
+    assert tel.model == "gpt-6.2-sol"
+    assert tel.provider == "openai-codex"
+
+    m = tel.apply_event(
+        {"type": "message_update", "assistantMessageEvent": {"type": "thinking_start"}},
+        t0 + 0.5,
+        t0,
+    )
+    assert m == "turn 1: thinking"
+    assert tel.phase == "thinking"
+
+    m = tel.apply_event(
+        {
+            "type": "tool_execution_start",
+            "toolCallId": "tc-1",
+            "toolName": "edit",
+            "args": {"path": "src/app.py", "oldText": "a", "newText": "b"},
+        },
+        t0 + 1.0,
+        t0,
+    )
+    assert m == "tool_start edit: src/app.py"
+    assert tel.touched_files == ["src/app.py"]
+
+    m = tel.apply_event(
+        {"type": "tool_execution_end", "toolCallId": "tc-1", "toolName": "edit", "isError": False},
+        t0 + 2.0,
+        t0,
+    )
+    assert m == "tool_end edit (ok, 1.0s)"
+    assert not tel.active_tools
+
+    tel.apply_event(
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "stop",
+                "usage": {
+                    "input": 1000,
+                    "output": 50,
+                    "cacheRead": 200,
+                    "totalTokens": 1250,
+                    "cost": {"total": 0.0125},
+                },
+                "content": [
+                    {
+                        "type": "thinking",
+                        "thinking": "secret",
+                        "thinkingSignature": "HUGE_ENCRYPTED_BLOB",
+                    },
+                    {"type": "text", "text": "Refactored src/app.py cleanly."},
+                ],
+            },
+        },
+        t0 + 2.5,
+        t0,
+    )
+
+    m = tel.apply_event(
+        {
+            "type": "agent_end",
+            "isTerminal": True,
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "ignored", "thinkingSignature": "BLOB"},
+                        {"type": "text", "text": "Refactored src/app.py cleanly."},
+                    ],
+                },
+            ],
+        },
+        t0 + 3.0,
+        t0,
+    )
+    assert m == "agent_end"
+    assert tel.final_text == "Refactored src/app.py cleanly."
+    snap = tel.snapshot(t0 + 3.0)
+    assert "HUGE_ENCRYPTED_BLOB" not in str(snap)
+    assert snap["usage"]["total_tokens"] == 1250
+    assert snap["usage"]["cost_usd"] == 0.0125
+
+
+def test_malformed_usage_fields_do_not_crash_telemetry() -> None:
+    tel = OmpTelemetry()
+    tel.apply_event(
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "usage": {
+                    "input": "not-a-number",
+                    "output": True,
+                    "cacheRead": None,
+                    "totalTokens": {"bad": 1},
+                    "cost": {"total": "N/A"},
+                },
+                "content": [{"type": "text", "text": "still captured"}],
+            },
+        },
+        1.0,
+        0.0,
+    )
+    assert tel.input_tokens == 0
+    assert tel.output_tokens == 0
+    assert tel.cost_usd == 0.0
+    assert tel.final_text == "still captured"
+
+
+def test_recent_events_ring_buffer_and_arg_summary() -> None:
+    tel = OmpTelemetry()
+    for i in range(RECENT_EVENT_LIMIT + 5):
+        tel.apply_event(
+            {"type": "tool_execution_start", "toolCallId": f"c{i}", "toolName": "read", "args": {"path": f"f{i}.py"}},
+            float(i),
+            0.0,
+        )
+    assert len(tel.recent_events) == RECENT_EVENT_LIMIT
+    assert tel.touched_files == []
+    assert summarize_tool_args("bash", {"command": "pytest -q\n  tests/"}) == "pytest -q tests/"

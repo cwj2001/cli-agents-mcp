@@ -1,0 +1,79 @@
+# cli-agents-mcp
+
+Lean, zero-bloat async MCP servers for orchestrating terminal coding agent CLIs (**`omp`**, **`codex`**, and future **`opencode`** / **`pi`**) from Antigravity (`agy`) or any MCP client.
+
+## Design Principles
+
+- **One repo, one independent MCP server per CLI**: enable/disable each CLI independently in `mcp_config.json` with lazy loading so unused CLIs cost zero schema tokens.
+- **No lowest-common-denominator abstraction**: `runtime.py` shares only process/streaming/watchdog/persistence primitives; each CLI keeps its exact native controls (`omp` thinking/preset/read_only/max_cost/restore, `codex` reasoning_effort/sandbox/worktree/review/output_schema).
+- **Zero prompt bloat**: passes `prompt` verbatim via stdin (no wrapper prompts), strips raw JSONL / encrypted thinking signatures from returned telemetry.
+- **Idle-liveness over hard timeout**: keeps running as long as events/stderr arrive; only triggers `stalled` after `idle_timeout_sec` of silence while preserving session/thread IDs for resume.
+
+## Layout
+
+```text
+src/cli_agents_mcp/
+├── runtime.py      # Shared safe line reader, idle watchdog helpers, process-group kill, atomic JSON
+├── omp/            # python3 -m cli_agents_mcp.omp
+└── codex/          # python3 -m cli_agents_mcp.codex
+```
+
+## Tools
+
+### `omp` (`python3 -m cli_agents_mcp.omp`)
+- `omp_models` — compact model selectors, supported `thinking` levels, and configured `modelRoles`
+- `omp_start` — non-blocking `omp -p --mode=json` run (`model`, `thinking`, `preset`, `read_only`, `max_cost_usd`, `idle_timeout_sec`)
+- `omp_wait` — event-driven wait with live MCP progress updates
+- `omp_status` — live telemetry (`phase`, `active_tools`, `idle_sec`, `touched_files`, `usage`) or job list
+- `omp_resume` — follow-up (`mode="continue"`) or crash/stall recovery (`mode="restore"`)
+- `omp_cancel` — clean process-group termination while keeping session files
+
+### `codex` (`python3 -m cli_agents_mcp.codex`)
+- `codex_models` — defaults from `~/.codex/config.toml` and compact models/efforts from configured `model_catalog_json`
+- `codex_start` — non-blocking `codex exec --json` run (`model`, `reasoning_effort`, `sandbox`, `worktree`, `output_schema`, `idle_timeout_sec`)
+- `codex_review` — non-blocking read-only `codex exec review` (`uncommitted`, `base`, `commit`, or custom `prompt`)
+- `codex_wait` — event-driven wait with live MCP progress updates
+- `codex_status` — live telemetry or job list
+- `codex_resume` — continue an existing `thread_id` (`codex exec resume`)
+- `codex_cancel` — clean process-group termination while keeping `thread_id`
+
+## Antigravity (`agy`) Configuration
+
+Add to `~/.gemini/config/mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "omp": {
+      "command": "/home/dev/.local/share/mise/installs/python/latest/bin/python3",
+      "args": ["-m", "cli_agents_mcp.omp"],
+      "env": {
+        "PYTHONPATH": "/home/dev/workspace/agy/cli-agents-mcp/src",
+        "OMP_BIN": "/home/dev/.local/bin/omp"
+      },
+      "timeoutSeconds": -1,
+      "tools": {
+        "omp_wait": { "background": "always" }
+      }
+    },
+    "codex": {
+      "command": "/home/dev/.local/share/mise/installs/python/latest/bin/python3",
+      "args": ["-m", "cli_agents_mcp.codex"],
+      "env": {
+        "PYTHONPATH": "/home/dev/workspace/agy/cli-agents-mcp/src",
+        "CODEX_BIN": "/home/dev/.local/share/mise/installs/node/latest/bin/codex"
+      },
+      "timeoutSeconds": -1,
+      "tools": {
+        "codex_wait": { "background": "always" }
+      }
+    }
+  }
+}
+```
+
+## Tests
+
+```bash
+python3 -m pytest -v
+```
