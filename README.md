@@ -10,6 +10,28 @@ Lean, zero-bloat async MCP servers for orchestrating terminal coding agent CLIs 
 - **Idle-liveness over hard timeout**: keeps running as long as events/stderr arrive; only triggers `stalled` after `idle_timeout_sec` of silence while preserving session/thread IDs for resume.
 - **Hard recursion guard**: `CLI_AGENTS_MCP_CALL_CHAIN` and `CLI_AGENTS_MCP_MAX_DEPTH` (default `2`, with `/proc` ancestor fallback) block cyclic or overly deep nested CLI calls across all adapters.
 
+## Choosing an Agent CLI
+
+Each wrapped CLI has distinct strengths and native controls, so you can route tasks to the best fit rather than forcing every job through one agent:
+
+| CLI | Primary Strengths | Standout Native Controls in This Repo | Best Fit |
+| --- | --- | --- | --- |
+| **`codex`** | First-party OpenAI harness tuned for GPT reasoning models (Responses API, patch editing, structured outputs); strong OS-level sandboxing and dedicated review mode. | `codex_review`, `reasoning_effort`, `sandbox`, `worktree`, `output_schema` | Hard engineering tasks, deep bug hunting, large refactors, automated code reviews, high-autonomy test/fix loops. |
+| **`claude`** | First-party Anthropic harness tuned for Claude models; strong codebase comprehension, careful refactoring, planning, and technical writing with built-in budget and permission controls. | `effort`, `permission_mode`, `tools`/`allowed_tools`, `max_budget_usd`, `worktree`, `fork` | Architecture/design reviews, nuanced refactors, documentation, and interactive/planned changes where strict tool or budget caps matter. |
+| **`pi`** | Minimal, transparent harness with a lean core toolset, low prompt/context overhead, broad multi-provider switching, and programmable TypeScript extensions/skills. | `thinking`, `tools`/`exclude_tools`, `no_mcp`, `no_extensions`, `offline`, `fork` | Cross-provider model switching, ops/shell troubleshooting, token-efficient runs, and clean-context tasks without heavy wrapper prompts. |
+| **`omp`** | Batteries-included fork of `pi` with richer built-in orchestration, role/preset routing, and custom multi-provider catalogs for mixing heterogeneous models under one CLI. | `thinking`, `preset`, `modelRoles`, `max_cost_usd`, `read_only`, `restore` | All-in-one multi-provider workflows (mixing OpenAI, Anthropic, and custom OpenAI-compatible gateways), cost-capped runs, and preset-driven automation. |
+| **`opencode`** | Client/server architecture (persistent backend, session DB, multi-client/Web support) with built-in LSP awareness, active open-source plugin/MCP ecosystem, and named agents/variants. | `model#variant`, `agent`, `files`, `worktree`, `fork`, `auto_approve` | LSP-assisted development, MCP-heavy workflows, multi-agent profiles, and tasks that benefit from attaching files or managing persistent sessions across clients. |
+| **`agy`** | First-party Google Antigravity CLI with direct protocol/quota support for Antigravity-hosted models (without proxy translation overhead) and multi-directory workspace access. | `effort`, `mode`, `sandbox`, `add_dirs`, `restore` | High-concurrency batch/background delegation and workloads targeting native Antigravity/Gemini models and quotas. |
+
+### Quick Routing Guide
+
+- **Hardest bugs, deep reasoning, or automated PR/diff reviews** → **`codex`** (`codex_start` / `codex_review`)
+- **Codebase understanding, careful refactoring, planning, or technical docs** → **`claude`**
+- **Lean context, quick ops/diagnostics, or clean cross-provider model switching** → **`pi`**
+- **Unified multi-provider/custom-gateway workflows with presets & cost caps** → **`omp`**
+- **LSP/MCP-centric workflows, named agent modes, or persistent multi-client sessions** → **`opencode`**
+- **Native Antigravity/Gemini model & quota utilization or high-concurrency background jobs** → **`agy`**
+
 ## Layout
 
 ```text
