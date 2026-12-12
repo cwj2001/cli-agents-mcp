@@ -79,76 +79,58 @@ src/cli_agents_mcp/
 Requires Python >= 3.11 and `mcp>=2.0.0`.
 
 ```bash
-# Option A: install editable into your Python environment (exposes omp-mcp, codex-mcp, pi-mcp, opencode-mcp, claude-mcp, agy-mcp)
-pip install -e .
-
-# Option B: install isolated CLI entry points with uv
+# Recommended: isolated non-editable install into ~/.local/bin (decouples live MCP servers from dev checkouts)
 uv tool install .
 
-# Option C: run directly from checkout without installing (set PYTHONPATH=/path/to/cli-agents-mcp/src)
+# Publish local code changes to the installed MCP servers after development:
+uv tool install --reinstall .
+
+# Alternative: standard wheel install into an existing Python environment
+pip install .
 ```
+
+This installs 6 standalone executables (`omp-mcp`, `codex-mcp`, `pi-mcp`, `opencode-mcp`, `claude-mcp`, `agy-mcp`) into `~/.local/bin` (or your environment's `bin` dir), completely isolated from your git working tree.
 
 ## Antigravity (`agy`) Configuration
 
 Add the adapters you actually use to `~/.gemini/config/mcp_config.json`.
 
-- If installed via `pip install -e .` / `uv tool install .`, use `"command": "omp-mcp"` (or `"python3"` with `"args": ["-m", "cli_agents_mcp.omp"]`) with no `PYTHONPATH`.
-- If running directly from a checkout, set `"command"` to your Python binary (e.g. `"python3"` or `"/path/to/venv/bin/python3"`) and `"PYTHONPATH": "/path/to/cli-agents-mcp/src"`.
+- Point `"command"` at the installed executable (e.g. `"omp-mcp"`, or `"~/.local/bin/omp-mcp"` expanded to your home path if your MCP host launches with a minimal `PATH` like `/usr/bin:/bin`).
 - `OMP_BIN` / `CODEX_BIN` / `PI_BIN` / `OPENCODE_BIN` / `CLAUDE_BIN` / `AGY_BIN` are **optional** overrides — omit them when the CLI is already on `PATH` or in standard install dirs (`~/.local/bin`, `~/.opencode/bin`, mise node bin), or set them explicitly when your MCP host starts with a minimal `PATH`.
 
 ```json
 {
   "mcpServers": {
     "omp": {
-      "command": "python3",
-      "args": ["-m", "cli_agents_mcp.omp"],
-      "env": {
-        "PYTHONPATH": "/path/to/cli-agents-mcp/src"
-      },
+      "command": "omp-mcp",
       "timeoutSeconds": -1,
       "tools": {
         "omp_wait": { "background": "always" }
       }
     },
     "codex": {
-      "command": "python3",
-      "args": ["-m", "cli_agents_mcp.codex"],
-      "env": {
-        "PYTHONPATH": "/path/to/cli-agents-mcp/src"
-      },
+      "command": "codex-mcp",
       "timeoutSeconds": -1,
       "tools": {
         "codex_wait": { "background": "always" }
       }
     },
     "pi": {
-      "command": "python3",
-      "args": ["-m", "cli_agents_mcp.pi"],
-      "env": {
-        "PYTHONPATH": "/path/to/cli-agents-mcp/src"
-      },
+      "command": "pi-mcp",
       "timeoutSeconds": -1,
       "tools": {
         "pi_wait": { "background": "always" }
       }
     },
     "opencode": {
-      "command": "python3",
-      "args": ["-m", "cli_agents_mcp.opencode"],
-      "env": {
-        "PYTHONPATH": "/path/to/cli-agents-mcp/src"
-      },
+      "command": "opencode-mcp",
       "timeoutSeconds": -1,
       "tools": {
         "opencode_wait": { "background": "always" }
       }
     },
     "claude": {
-      "command": "python3",
-      "args": ["-m", "cli_agents_mcp.claude"],
-      "env": {
-        "PYTHONPATH": "/path/to/cli-agents-mcp/src"
-      },
+      "command": "claude-mcp",
       "timeoutSeconds": -1,
       "tools": {
         "claude_wait": { "background": "always" }
@@ -158,20 +140,16 @@ Add the adapters you actually use to `~/.gemini/config/mcp_config.json`.
 }
 ```
 
-> Tip: If your MCP host launches with a stripped `PATH` (for example `/usr/bin:/bin`), use the absolute path to your `python3` binary (from `which python3`) and optionally add `"<CLI>_BIN": "/path/to/<cli>"` in `env`.
+> Tip: If your MCP host launches with a stripped `PATH` (for example `/usr/bin:/bin`), use the absolute path from `which omp-mcp` (e.g. `/path/to/.local/bin/omp-mcp`) and optionally set `"<CLI>_BIN": "/path/to/<cli>"` in `env`.
 
 ## Calling `agy` from Other MCP Clients
 
-For non-`agy` clients (`omp`, `codex`, `claude`, `opencode`, `pi`), register `cli_agents_mcp.agy` (do **not** wire `agy` into `agy`'s own `mcp_config.json`; the built-in recursion guard also blocks self-calls):
+For non-`agy` clients (`omp`, `codex`, `claude`, `opencode`, `pi`), register `agy-mcp` (do **not** wire `agy` into `agy`'s own `mcp_config.json`; the built-in recursion guard also blocks self-calls):
 
 ```json
 {
   "agy": {
-    "command": "python3",
-    "args": ["-m", "cli_agents_mcp.agy"],
-    "env": {
-      "PYTHONPATH": "/path/to/cli-agents-mcp/src"
-    }
+    "command": "agy-mcp"
   }
 }
 ```
