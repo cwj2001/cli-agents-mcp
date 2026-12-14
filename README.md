@@ -12,40 +12,22 @@ Lean, zero-bloat async MCP servers for orchestrating terminal coding agent CLIs 
 
 ## Choosing an Agent CLI
 
-**Separate CLI harness capabilities from backend models.** A CLI's protocol does not guarantee which vendor's models are configured on a given host—for example, `claude` speaks the Anthropic Messages API and is often pointed at an LLM gateway serving bridged GPT or third-party models with **no official Claude models available**. Always inspect `<cli>_models` at runtime before routing. For the full orchestrator decision matrix, gateway-aware model routing rules, and task recipes, see [`docs/orchestrator-routing.md`](docs/orchestrator-routing.md).
+Choose the CLI for **how the task should run**. Choose the model separately, or omit `model` to use the CLI's configured default.
 
-| CLI | Harness Strengths & Protocol | Model Selector & Effort Control | Standout Native Controls in This Repo |
-| --- | --- | --- | --- |
-| **`codex`** | First-party OpenAI Responses API harness (native patch editing, OS sandboxing, structured outputs, dedicated diff review). | Bare slug (`gpt-6.3-astra`) + `reasoning_effort` (`none..max`, `ultra`) | `codex_review`, `sandbox`, `worktree`, `output_schema`, `profile`, `add_dirs` |
-| **`claude`** | Claude Code harness speaking the Anthropic Messages API (direct Anthropic **or** LLM gateway, which may bridge GPT/other models rather than official Claude). Strongest permission/budget/read-only guardrails. | Configured ID or alias (`sonnet`/`opus`/`haiku` via gateway mapping) + `effort` (`low..max`) | `read_only` (`plan` + `Read,Grep,Glob` + `disableAllHooks` + MCP off), `permission_mode`, `tools`/`allowed_tools`, `no_mcp`, `max_budget_usd`, `worktree`, `add_dirs`, `fork`/`restore` |
-| **`pi`** | Minimal, transparent harness with lean core tools, low prompt overhead, clean multi-provider switching, and TS extensions. | `provider/id` (or `:thinking`) + `thinking` (`off..max`) | `read_only` (`read,grep,find,ls` + `--no-mcp`), `tools`/`exclude_tools`, `no_mcp`, `no_extensions`, `offline`, `fork`/`restore` |
-| **`omp`** | Batteries-included fork of `pi` with rich built-in tooling (LSP, AST edit, eval, browser/desktop, custom gateway catalogs) and role/preset routing (`modelRoles` exposed by `omp_models`). | `provider/id` + `thinking` (`off..max`, `auto`) | `preset`, `tools`, `service_tier`, `max_cost_usd`, `profile`, `add_dirs`, `read_only`, `restore` |
-| **`opencode`** | Open-source multi-provider harness with built-in LSP awareness, plugin/MCP ecosystem, named agents, and file attachment. **Runs isolated per job via `opencode run --standalone`** (sessions persist via `opencode_resume`, not a shared live daemon). | `provider/model` (or `#variant`) + `variant` | `agent`, `read_only` (`plan` + default-deny permissions), `auto_approve`, `worktree`, `files`, `fork` |
-| **`agy`** | First-party Antigravity CLI with direct protocol/quota support for Antigravity-hosted models (typically Gemini 4 / Orchestrator and hosted Claude, without proxy translation). | Native ID from `agy_models` + `effort` (`none..max`) + `mode` | `sandbox`, `read_only` (`--sandbox` + deny rules; hooks unaffected in `1.5.29`), `add_dirs`, `restore` |
+| CLI | Useful when you need to… | Relevant controls |
+| --- | --- | --- |
+| `codex` | Review a Git diff or produce a result that conforms to a JSON schema. | `codex_review` for diffs; `codex_start` with `output_schema` for structured results |
+| `claude` | Restrict which tools a job can use or explore alternatives from the same conversation. | `permission_mode`, `tools`, `allowed_tools`, `max_budget_usd`, session fork |
+| `pi` | Run a focused lookup or compare models with extensions and MCP tools disabled. | `tools`, `exclude_tools`, `no_extensions`, `no_mcp` |
+| `omp` | Reuse a tool setup across multi-step tasks, such as code navigation, editing and browser checks. | `preset`, `profile`, `tools`, `max_cost_usd` |
+| `opencode` | Attach files or use a named agent for LSP-assisted edits. | `files`, `agent`, `variant`, `worktree` |
+| `agy` | Work across directories in an Antigravity sandbox or recover an interrupted conversation. | `add_dirs`, `sandbox`, `mode`, session restore |
 
-### Hard-Constraint Snapshot
-
-- **Parallel write isolation (`worktree`)**: `codex`, `claude`, `opencode` (on `omp`/`pi`/`agy`, orchestrator must enforce disjoint files).
-- **Strictest `read_only` isolation**: `claude` (`plan` + `Read,Grep,Glob` + `disableAllHooks` + MCP off) and `codex` (`sandbox="read-only"` / `codex_review`).
-- **Hard USD cost cap**: `claude` (`max_budget_usd`) and `omp` (`max_cost_usd`).
-- **Strict JSON output schema**: `codex` (`output_schema`).
-- **Session branching (`fork`)**: `claude`, `pi`, `opencode`.
-- **Multi-directory access (`add_dirs`)**: `codex`, `claude`, `omp`, `agy` (`opencode` supports explicit `files` attachment).
-
-### Quick Routing Guide
-
-- **Hard engineering, GPT reasoning models (native Responses API), automated diff reviews, or strict JSON output** → **`codex`** (`codex_start` / `codex_review`, `output_schema`, `worktree`)
-- **Strict read-only audits, tool whitelists, USD budget caps, or `worktree` + `fork` workflows** → **`claude`** (check `claude_models` first—if gateway-bridged to GPT with no official Claude models, avoid picking `claude` merely to get Claude model traits)
-- **Lean-context diagnostics, zero-plugin A/B checks, or low-overhead multi-provider runs** → **`pi`** (`read_only`, `no_mcp`, `no_extensions`, `offline`)
-- **All-in-one multi-provider/gateway workflows, presets, rich built-in tooling, or cost caps** → **`omp`** (`preset`, `max_cost_usd`, `service_tier`)
-- **LSP/MCP-assisted edits, named agent modes, file attachment, or `worktree` + `fork` on multi-provider models** → **`opencode`** (`agent`, `files`, `worktree`, `fork`)
-- **Native Antigravity/Gemini (and Antigravity-hosted Claude) models & quotas, or high-concurrency background batches** → **`agy`** (`agy_models` → `agy_start`)
+See the [orchestrator guide](docs/orchestrator-routing.md) for model selectors, read-only jobs, parallel writes and session recovery.
 
 ## Layout
 
 ```text
-docs/
-└── orchestrator-routing.md  # Agent-ready CLI + model selection guide, constraint matrix, and task recipes
 src/cli_agents_mcp/
 ├── runtime.py      # Shared safe line reader, idle watchdog helpers, pidfd kill, recursion guard, atomic JSON
 ├── omp/            # python3 -m cli_agents_mcp.omp
