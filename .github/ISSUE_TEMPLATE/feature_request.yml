@@ -1,0 +1,23 @@
+name: Feature request
+description: Suggest an adapter, native CLI option or improvement to a workflow.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: workflow
+    attributes:
+      label: What are you trying to do?
+      description: Name the CLI or MCP client and describe what is missing today. Use a synthetic example, not real prompts or credentials.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What should the caller be able to do?
+      description: Describe the tool call and the result you would expect. Mention any required permissions.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Alternatives or upstream documentation
+      description: For a new CLI or option, link to the relevant documentation and note the supported version if known.

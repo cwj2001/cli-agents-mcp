@@ -21,6 +21,22 @@ Your client starts both jobs and gets a `job_id` for each. It can keep working, 
 
 Each CLI runs through its own local [MCP](https://modelcontextprotocol.io/) server. Register just the agents you need. They keep their existing logins, model settings and tools.
 
+<details>
+<summary><strong>Why MCP rather than ACP?</strong></summary>
+
+These protocols answer different questions:
+
+| What are you building? | What fits? |
+| --- | --- |
+| An editor that hosts an interactive agent conversation | [Agent Client Protocol (ACP)](https://agentclientprotocol.com/get-started/introduction) gives the client a session, streamed updates and [permission requests](https://agentclientprotocol.com/protocol/v1/prompt-turn). |
+| An existing MCP client that delegates part of its work | [MCP tools](https://modelcontextprotocol.io/specification/latest/server/tools) let the client call `codex_review` or `pi_start` and use the results in its own conversation. |
+
+This project uses the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) over stdio. It implements **CLI adapters, not a new protocol**. The adapters launch native commands, translate their events and track jobs. For example, `codex_review` runs `codex exec review` and returns a `job_id` for `codex_wait`. That ID identifies a run, not an ACP session.
+
+Using ACP directly would require the caller to speak ACP and each target to offer an ACP endpoint or bridge. Here, the caller already speaks MCP and the target only needs its CLI. The two can also work together: an editor can [pass MCP servers to an ACP agent](https://agentclientprotocol.com/protocol/v1/session-setup#creating-a-session), which can then call these tools.
+
+</details>
+
 ## Quick start
 
 You'll need Python 3.11+ on a POSIX system, a client that supports MCP over stdio, and at least one coding CLI installed and signed in.
@@ -116,6 +132,8 @@ Avoid registering an agent's own server inside that agent. The adapters block re
 ## Development
 
 [![CI](https://github.com/cwj2001/cli-agents-mcp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/cwj2001/cli-agents-mcp/actions/workflows/ci.yml)
+
+[Contributing](CONTRIBUTING.md) · [Report a bug or request a feature](https://github.com/cwj2001/cli-agents-mcp/issues/new/choose) · [Report a security issue privately](SECURITY.md)
 
 GitHub Actions runs the tests on Linux for pull requests and pushes to `main`. The tests use local CLI fixtures and require no model credentials.
 

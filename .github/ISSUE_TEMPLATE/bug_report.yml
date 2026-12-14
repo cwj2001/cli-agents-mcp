@@ -1,0 +1,42 @@
+name: Bug report
+description: Report unexpected behavior in a CLI adapter or shared job handling.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For security issues, follow the [security policy](https://github.com/cwj2001/cli-agents-mcp/security/policy) instead. Use synthetic examples and remove credentials, private paths, prompts and session IDs.
+  - type: input
+    id: tool
+    attributes:
+      label: Affected tool or adapter
+      placeholder: "For example: codex_resume, pi_wait, or multiple adapters"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the package version or commit, OS, Python, MCP client and CLI versions.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the tool calls and relevant options, including read-only mode or timeouts.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include the job state and a short redacted error if relevant, not a full transcript.
+    validations:
+      required: true
