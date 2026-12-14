@@ -1,16 +1,29 @@
-# cli-agents-mcp
+# <img src="docs/assets/cli-agents-mcp.svg" alt="cli-agents-mcp" width="100%">
 
-Run coding agents from any [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) client that supports local stdio servers. Start a task, keep working while the CLI runs, then collect the result or continue the session.
+<p align="center">
+  <strong>Delegate work to the coding CLIs you already use, from one MCP client.</strong>
+</p>
 
-The package provides one independent server per CLI: `codex-mcp`, `claude-mcp`, `pi-mcp`, `omp-mcp`, `opencode-mcp` and `agy-mcp`. Register only the ones you need. Each CLI keeps its own authentication, model settings and tools.
+<p align="center">
+  <a href="#quick-start">Quick&nbsp;start</a> &nbsp;&nbsp;
+  <a href="#choosing-an-agent-cli">Supported&nbsp;agents</a> &nbsp;&nbsp;
+  <a href="docs/client-configuration.md">Client&nbsp;setup</a> &nbsp;&nbsp;
+  <a href="docs/orchestrator-routing.md">Orchestration&nbsp;guide</a>
+</p>
+
+## How it works
+
+Give your client a task like this:
+
+> Ask Codex to review my uncommitted changes. In parallel, ask Pi to find the tests for session recovery. Compare the findings and tell me which cases are missing.
+
+Your client starts both jobs and gets a `job_id` for each. It can keep working, collect results as they arrive, or ask either agent a follow-up in its original session.
+
+Each CLI runs through its own local [MCP](https://modelcontextprotocol.io/) server. Register just the agents you need. They keep their existing logins, model settings and tools.
 
 ## Quick start
 
-### Prerequisites
-
-- Python 3.11 or newer on a POSIX system. The runtime uses file locks and process groups. On Linux it also uses `/proc` for process identification and recursion checks.
-- An MCP client that can launch local processes.
-- At least one coding CLI installed and configured separately. Confirm it works from the account that will run the server. The example below uses `codex`.
+You'll need Python 3.11+ on a POSIX system, a client that supports MCP over stdio, and at least one coding CLI installed and signed in.
 
 ### Install
 
@@ -20,11 +33,11 @@ cd cli-agents-mcp
 uv tool install .
 ```
 
-Alternatively, run `python -m pip install .` from the checkout in an active virtual environment. Both methods install all six server commands and their Python dependencies, not the coding CLIs themselves.
+Prefer pip? Run `python -m pip install .` in a virtual environment instead of the last command. Both methods install all six adapters, not the underlying CLIs.
 
 ### Connect a client
 
-For clients that use `mcpServers` JSON, merge this entry into the client configuration:
+To delegate to Codex, add this entry to a client that uses `mcpServers` JSON:
 
 ```json
 {
@@ -34,70 +47,84 @@ For clients that use `mcpServers` JSON, merge this entry into the client configu
 }
 ```
 
-Reload the client and check that it lists `codex_start` and `codex_wait`. If Codex itself is your client, register a different CLI instead. See [client configuration](docs/client-configuration.md) for other formats, executable paths and timeouts.
+Reload your client and look for `codex_start` and `codex_wait`. To try the parallel example above, add `pi-mcp` as a second server.
+
+**Using Codex as the client?** Register a different agent, such as `agy-mcp`. See [configuration examples for all six clients](docs/client-configuration.md) for the exact format.
 
 ### Run a first task
 
-Call `codex_start` with the following arguments. Here `.` means the server's working directory. If the server did not start in this checkout, replace `.` with the absolute path to the checkout.
+Call `codex_start` with these arguments. Replace `.` with the absolute path to this checkout if the server runs elsewhere.
 
 ```json
 {
   "cwd": ".",
-  "prompt": "Read pyproject.toml and list the installed server commands.",
-  "sandbox": "read-only"
+  "sandbox": "read-only",
+  "prompt": "Read pyproject.toml and list the installed server commands."
 }
 ```
 
-The call returns a `job_id` immediately. Pass that value to `codex_wait` as `job_id`. When `state` is `done`, `final_text` should list the six commands. If the job fails, inspect `error` and use `codex_status` with the same ID for details.
+Pass the returned `job_id` to `codex_wait`. When `state` is `done`, look for the six commands in `final_text`. If the job fails, check `error` and the [troubleshooting guide](docs/client-configuration.md#troubleshooting).
 
 ## Choosing an Agent CLI
 
-Choose the CLI for **how the task should run**. Choose the model separately, or omit `model` to use the CLI's configured default.
+Choose the tools and permissions the task needs. Omit `model` to keep the CLI's default, or [select a model explicitly](docs/orchestrator-routing.md#model-selection-is-optional).
 
-| CLI | Useful when you need to… | Relevant controls |
+| Agent | Server command | A good fit for |
 | --- | --- | --- |
-| `codex` | Review a Git diff or produce a result that conforms to a JSON schema. | `codex_review` for diffs; `codex_start` with `output_schema` for structured results |
-| `claude` | Restrict which tools a job can use or explore alternatives from the same conversation. | `permission_mode`, `tools`, `allowed_tools`, `max_budget_usd`, session fork |
-| `pi` | Run a focused lookup or compare models with extensions and MCP tools disabled. | `tools`, `exclude_tools`, `no_extensions`, `no_mcp` |
-| `omp` | Reuse a tool setup across multi-step tasks, such as code navigation, editing and browser checks. | `preset`, `profile`, `tools`, `max_cost_usd` |
-| `opencode` | Attach files or use a named agent for LSP-assisted edits. | `files`, `agent`, `variant`, `worktree` |
-| `agy` | Work across directories in an Antigravity sandbox or recover an interrupted conversation. | `add_dirs`, `sandbox`, `mode`, session restore |
+| Codex | `codex-mcp` | Reviewing Git diffs or returning schema-validated JSON |
+| Claude Code | `claude-mcp` | Limiting tools and spending, or forking a conversation |
+| Pi | `pi-mcp` | Focused lookups with extensions and MCP tools disabled |
+| OMP | `omp-mcp` | Reusing presets across multi-step editing and verification tasks |
+| OpenCode | `opencode-mcp` | Attaching files or choosing a named agent for LSP-assisted edits |
+| Antigravity | `agy-mcp` | Working across directories or restoring an interrupted task |
 
-## Available tools
+## Working with jobs
 
-Replace `<cli>` with the CLI name, for example `pi_start`. Your MCP client may add a server prefix to tool names.
+**Start** returns immediately. **Wait** reports progress without polling. **Resume** continues a recorded conversation and returns a new job ID. Keep using the same adapter for each step.
 
-| Tool | Purpose |
+<details>
+<summary><strong>Tool reference</strong></summary>
+
+Replace `<cli>` with the command name before `-mcp`, for example `pi_start`. Clients may add their own prefix.
+
+| Tool | When to use it |
 | --- | --- |
-| `<cli>_models` | Inspect model selectors or configured defaults and aliases. |
-| `<cli>_start` | Start a job with `cwd` and `prompt` and return its `job_id`. |
-| `<cli>_wait` | Wait for the result with progress notifications, without polling. |
-| `<cli>_status` | Inspect one job by ID or omit the ID to list recent jobs. |
-| `<cli>_resume` | Continue a recorded session and return a new job ID. |
-| `<cli>_cancel` | Stop a job. This does not undo file changes. |
-| `codex_review` | Review uncommitted changes, a base branch or a commit in read-only mode. |
+| `<cli>_models` | Inspect configured models, defaults or aliases. |
+| `<cli>_start` | Send a `prompt` and working directory (`cwd`). |
+| `<cli>_wait` | Collect the result for a `job_id`. |
+| `<cli>_status` | Inspect one job or omit the ID to list recent jobs. |
+| `<cli>_resume` | Ask a follow-up using the previous `job_id`. Wait on the new ID. |
+| `<cli>_cancel` | Stop a job without undoing its file changes. |
+| `codex_review` | Review uncommitted changes, a base branch or a commit. |
 
-## Jobs and sessions
+</details>
 
-Use the same server for a job's start, wait and follow-up calls. Keep the `job_id` rather than a CLI-specific thread or session ID. A resumed job has its own ID; use that new ID for the next wait.
+<details>
+<summary><strong>Timeouts, session recovery and nested jobs</strong></summary>
 
-`idle_timeout_sec` limits how long a job can go without output, not its total runtime. The default is 600 seconds; `0` disables the idle timeout. If a job stalls, check its status before resuming. The client's tool-call timeout is independent.
+`idle_timeout_sec` limits silence, not total runtime. The default is 600 seconds; `0` disables the idle timeout. Client tool-call timeouts are independent. Check the original job's status before retrying a timed-out call.
 
-See the [orchestrator guide](docs/orchestrator-routing.md) for model selectors, session forks, recovery and parallel edits.
+See [waiting and resuming](docs/orchestrator-routing.md#waiting-and-resuming) for CLI-specific restore and fork options.
 
-## Permissions
+Avoid registering an agent's own server inside that agent. The adapters block recursive calls and limit nested delegation to two levels by default (`CLI_AGENTS_MCP_MAX_DEPTH`). On Linux, they also use `/proc` to identify processes and recover the call chain.
 
-- Use a trusted checkout and grant only the access the task needs. Jobs can edit files or run commands by default. For analysis, use `sandbox="read-only"` with `codex_start` or `read_only=true` with the other adapters.
-- Read-only controls vary by CLI. Tool restrictions are not an OS sandbox, and a separate Git worktree isolates edits, not permissions.
-- Avoid registering an agent's own server inside that agent. The servers guard against recursive calls and limit nested delegation to two levels by default (`CLI_AGENTS_MCP_MAX_DEPTH`).
+</details>
+
+> [!IMPORTANT]
+> Run jobs in trusted checkouts. Agents can edit files or run commands by default. For analysis, use `sandbox="read-only"` with `codex_start` or `read_only=true` with other adapters. Tool restrictions and Git worktrees are not OS sandboxes.
 
 ## Development
 
-From the checkout in a virtual environment:
+<details>
+<summary><strong>Run the tests from a checkout</strong></summary>
+
+In a virtual environment:
 
 ```sh
 python -m pip install -e . pytest pytest-asyncio
 python -m pytest -v
 ```
 
-If your client uses a separate `uv tool` installation, run `uv tool install --reinstall .` after changing the source and restart the server.
+If your MCP client uses a separate `uv tool` installation, run `uv tool install --reinstall .` and restart the server after source changes.
+
+</details>
