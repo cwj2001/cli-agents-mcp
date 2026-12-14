@@ -183,14 +183,14 @@ def test_codex_list_models_from_toml_and_catalog(tmp_path: Path) -> None:
         f'model = "gpt-6.2-sol"\n'
         f'model_reasoning_effort = "xhigh"\n'
         f'sandbox_mode = "workspace-write"\n'
-        f'api_key = "SHOULD_NOT_APPEAR"\n'
+        f'api_key = "<test-api-key>"\n'
         f'model_catalog_json = "{catalog}"\n',
         encoding="utf-8",
     )
 
     mgr = CodexJobManager(state_dir=tmp_path / "state", codex_home=codex_home)
     res = mgr.list_models(query="sol")
-    assert "SHOULD_NOT_APPEAR" not in json.dumps(res)
+    assert "<test-api-key>" not in json.dumps(res)
     assert res["configured"]["model"] == "gpt-6.2-sol"
     assert res["total_matched"] == 1
     assert res["models"][0]["slug"] == "gpt-6.2-sol"

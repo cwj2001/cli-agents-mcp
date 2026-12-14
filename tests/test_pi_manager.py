@@ -242,8 +242,8 @@ async def test_pi_models_listing_filtering_and_safe_settings(
                 "defaultThinkingLevel": "high",
                 "defaultTools": ["read", "bash"],
                 "modelThinkingLevels": {"openai-codex/gpt-6.2-sol": "high"},
-                "apiKey": "SECRET-MUST-NOT-LEAK",
-                "httpProxy": "http://user:pass@proxy",
+                "apiKey": "<test-api-key>",
+                "httpProxy": "http://proxy.example.com:8080",
             }
         ),
         encoding="utf-8",
@@ -261,6 +261,7 @@ async def test_pi_models_listing_filtering_and_safe_settings(
         assert res["configured"]["defaultModel"] == "gpt-6.2-sol"
         assert "apiKey" not in res["configured"]
         assert "httpProxy" not in res["configured"]
+        assert "<test-api-key>" not in json.dumps(res)
         assert "auto" not in res["valid_thinking_levels"]
 
         monkeypatch.setenv("FAKE_PI_MODE", "models_empty")

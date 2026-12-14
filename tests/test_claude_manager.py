@@ -158,13 +158,13 @@ async def test_claude_models_safe_defaults_no_secrets(
     (cfg_dir / "settings.json").write_text(
         json.dumps(
             {
-                "model": "dragon3api/claude-sonnet-5-5",
-                "apiKeyHelper": "/secret/helper.sh",
+                "model": "example-provider/claude-sonnet",
+                "apiKeyHelper": "example-key-helper",
                 "env": {
-                    "ANTHROPIC_DEFAULT_OPUS_MODEL": "dragon3api/claude-opus-5-5",
-                    "ANTHROPIC_DEFAULT_SONNET_MODEL": "dragon3api/claude-sonnet-5-5",
-                    "ANTHROPIC_BASE_URL": "http://10.0.0.1:8317",
-                    "ANTHROPIC_API_KEY": "sk-ant-SECRET",
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL": "example-provider/claude-opus",
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL": "example-provider/claude-sonnet",
+                    "ANTHROPIC_BASE_URL": "https://gateway.example.com",
+                    "ANTHROPIC_API_KEY": "<test-api-key>",
                 },
             }
         ),
@@ -178,8 +178,9 @@ async def test_claude_models_safe_defaults_no_secrets(
     mgr = ClaudeJobManager(state_dir=tmp_path / "state", claude_config_dir=cfg_dir)
     try:
         res = mgr.list_models()
-        assert res["configured"]["model"] == "dragon3api/claude-sonnet-5-5"
-        assert res["configured"]["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "dragon3api/claude-opus-5-5"
+        assert res["configured"]["model"] == "example-provider/claude-sonnet"
+        assert res["configured"]["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "example-provider/claude-opus"
+        assert "<test-api-key>" not in json.dumps(res)
         assert "apiKeyHelper" not in res["configured"]
         assert "ANTHROPIC_API_KEY" not in res["configured"]
         assert "ANTHROPIC_BASE_URL" not in res["configured"]

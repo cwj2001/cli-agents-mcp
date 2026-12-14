@@ -120,18 +120,18 @@ async def test_agy_models_tsv_filtering_and_safe_settings(tmp_path: Path) -> Non
                 "model": "Gemini 4 Neon (XHigh)",
                 "effort": "high",
                 "sandbox": True,
-                "secretToken": "MUST_NOT_LEAK",
+                "secretToken": "<test-token>",
             }
         ),
         encoding="utf-8",
     )
-    (cfg_dir / "antigravity-oauth-token").write_text("OAUTH_SECRET_NEVER_READ", encoding="utf-8")
+    (cfg_dir / "antigravity-oauth-token").write_text("<test-oauth-token>", encoding="utf-8")
 
     mgr = AgyJobManager(state_dir=tmp_path / "state", agy_bin=str(fake), config_dir=cfg_dir)
     res = await mgr.list_models(query="neon")
     dumped = json.dumps(res)
-    assert "MUST_NOT_LEAK" not in dumped
-    assert "OAUTH_SECRET_NEVER_READ" not in dumped
+    assert "<test-token>" not in dumped
+    assert "<test-oauth-token>" not in dumped
     assert res["configured"] == {"model": "Gemini 4 Neon (XHigh)", "effort": "high", "sandbox": True}
     assert res["total_matched"] == 2
     assert res["models"][0] == {"id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"}

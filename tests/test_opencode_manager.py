@@ -43,7 +43,7 @@ def emit(obj):
 if args and args[0] == "models":
     sys.stdout.write("openai/gpt-6.2-sol\\n")
     sys.stdout.write("openai/gpt-6.2-astra\\n")
-    sys.stdout.write("cliproxy/claude-opus-5\\n")
+    sys.stdout.write("example-provider/claude-opus-5\\n")
     sys.stdout.write("opencode/big-pickle\\n")
     sys.stdout.flush()
     sys.exit(0)
@@ -131,7 +131,7 @@ async def test_opencode_models_filtering_and_safe_jsonc_defaults(tmp_path: Path)
           /* block comment */
           "default_agent": "build",
           "provider": {
-            "openai": { "apiKey": "SECRET_KEY_MUST_NEVER_LEAK" }
+            "openai": { "apiKey": "<test-api-key>" }
           },
         }
         """,
@@ -141,7 +141,7 @@ async def test_opencode_models_filtering_and_safe_jsonc_defaults(tmp_path: Path)
     mgr = OpencodeJobManager(state_dir=tmp_path / "state", opencode_bin=str(fake), config_dir=cfg_dir)
     res = await mgr.list_models(query="sol", provider="openai")
     dumped = json.dumps(res)
-    assert "SECRET_KEY_MUST_NEVER_LEAK" not in dumped
+    assert "<test-api-key>" not in dumped
     assert res["configured"] == {"model": "openai/gpt-6.2-sol", "default_agent": "build"}
     assert res["total_matched"] == 1
     assert res["models"] == [{"selector": "openai/gpt-6.2-sol", "provider": "openai", "id": "gpt-6.2-sol"}]

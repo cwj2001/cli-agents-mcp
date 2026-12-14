@@ -56,7 +56,7 @@ async def omp_models(
 ) -> dict[str, Any]:
     """List available omp models, supported thinking levels, and configured modelRoles.
 
-    Filter with query (substring) or provider (e.g. 'openai-codex', 'cliproxy') to keep output small.
+    Filter with query (substring) or provider (e.g. 'openai-codex', 'example-provider') to keep output small.
     """
     return await _get_manager(ctx).list_models(query=query, provider=provider, limit=limit)
 

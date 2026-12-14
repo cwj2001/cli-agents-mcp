@@ -21,7 +21,7 @@ def test_full_claude_event_lifecycle_strips_thinking_and_tracks_files() -> None:
             "type": "system",
             "subtype": "init",
             "session_id": "ses-claude-1",
-            "model": "dragon3api/claude-sonnet-5-5",
+            "model": "example-provider/claude-sonnet-5-5",
             "permissionMode": "acceptEdits",
             "tools": ["Read", "Edit", "Write", "Bash"],
         },

@@ -52,7 +52,7 @@ if args and args[0] == "models":
     emit({{
         "models": [
             {{"provider": "openai-codex", "id": "gpt-6.2-sol", "selector": "openai-codex/gpt-6.2-sol", "name": "GPT 6.2 Sol", "thinking": ["low", "high", "xhigh"], "contextWindow": 922000, "maxTokens": 128000}},
-            {{"provider": "cliproxy", "id": "claude-opus-5", "selector": "cliproxy/claude-opus-5", "name": "Claude Opus 5", "thinking": ["low", "high"], "contextWindow": 1000000, "maxTokens": 8192}},
+            {{"provider": "example-provider", "id": "claude-opus-5", "selector": "example-provider/claude-opus-5", "name": "Claude Opus 5", "thinking": ["low", "high"], "contextWindow": 1000000, "maxTokens": 8192}},
         ]
     }})
     sys.exit(0)
