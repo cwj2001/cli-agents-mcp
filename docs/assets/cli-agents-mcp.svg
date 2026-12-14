@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 216" width="1000" height="216" role="img" aria-labelledby="title desc">
+  <title id="title">cli-agents-mcp</title>
+  <desc id="desc">A terminal prompt connects to six independent coding agents.</desc>
+  <defs>
+    <linearGradient id="ink" x2="1" y2="0.35">
+      <stop stop-color="#0e1930"/>
+      <stop offset="1" stop-color="#172949"/>
+    </linearGradient>
+    <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="8" cy="8" r="1" fill="#98b5dc" opacity=".18"/>
+    </pattern>
+    <g id="terminal" stroke="currentColor" stroke-linejoin="round" stroke-linecap="round">
+      <rect x="-23" y="-16" width="46" height="32" rx="7" fill="#13223f" stroke-width="2"/>
+      <path d="m-11-6 6 6-6 6 M0 6h10" fill="none" stroke-width="2.8"/>
+    </g>
+    <g id="lanes" fill="none" stroke="currentColor" stroke-width="3">
+      <path d="M676 88h18c37 0 42-58 79-58h17"/>
+      <path d="M676 96h57c35 0 38-40 78-40h44"/>
+      <path d="M676 104h106c30 0 34-17 66-17h72"/>
+    </g>
+  </defs>
+  <rect width="1000" height="216" rx="15" fill="url(#ink)"/>
+  <rect x="592" y="6" width="392" height="204" fill="url(#grid)"/>
+  <text x="46" y="126" fill="#f4f8ff" font-size="62" font-weight="700" font-family="ui-monospace, 'DejaVu Sans Mono', 'Liberation Mono', monospace" letter-spacing="-3">cli-agents-mcp</text>
+  <path d="M539 129h32" stroke="#61e6cf" stroke-width="7"/>
+  <g color="#61e6cf">
+    <use href="#lanes"/>
+    <use href="#terminal" x="813" y="30"/>
+    <use href="#terminal" x="878" y="56"/>
+    <use href="#terminal" x="943" y="87"/>
+  </g>
+  <g color="#acacff">
+    <use href="#lanes" transform="translate(0 216) scale(1 -1)"/>
+    <use href="#terminal" x="813" y="186"/>
+    <use href="#terminal" x="878" y="160"/>
+    <use href="#terminal" x="943" y="129"/>
+  </g>
+  <g fill="#f4f8ff" stroke="#172949" stroke-width="2">
+    <circle cx="719" cy="76" r="5"/>
+    <circle cx="844" cy="87" r="5"/>
+    <circle cx="763" cy="131" r="5"/>
+  </g>
+  <g stroke-linejoin="round" stroke-linecap="round">
+    <rect x="607" y="75" width="78" height="66" rx="13" fill="#0d192f" stroke="#e4efff" stroke-width="3"/>
+    <path d="M609 92h74" stroke="#e4efff" stroke-width="2"/>
+    <path d="m627 106 10 10-10 10 M645 126h17" fill="none" stroke="#e4efff" stroke-width="4"/>
+    <path d="M619 84h.1m8 0h.1m8 0h.1" stroke="#61e6cf" stroke-width="3.6"/>
+  </g>
+</svg>
