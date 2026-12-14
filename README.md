@@ -10,6 +10,21 @@ Lean, zero-bloat async MCP servers for orchestrating terminal coding agent CLIs 
 - **Idle-liveness over hard timeout**: keeps running as long as events/stderr arrive; only triggers `stalled` after `idle_timeout_sec` of silence while preserving session/thread IDs for resume.
 - **Hard recursion guard**: `CLI_AGENTS_MCP_CALL_CHAIN` and `CLI_AGENTS_MCP_MAX_DEPTH` (default `2`, with `/proc` ancestor fallback) block cyclic or overly deep nested CLI calls across all adapters.
 
+## Choosing an Agent CLI
+
+Choose the CLI for **how the task should run**. Choose the model separately, or omit `model` to use the CLI's configured default.
+
+| CLI | Useful when you need to… | Relevant controls |
+| --- | --- | --- |
+| `codex` | Review a Git diff or produce a result that conforms to a JSON schema. | `codex_review` for diffs; `codex_start` with `output_schema` for structured results |
+| `claude` | Restrict which tools a job can use or explore alternatives from the same conversation. | `permission_mode`, `tools`, `allowed_tools`, `max_budget_usd`, session fork |
+| `pi` | Run a focused lookup or compare models with extensions and MCP tools disabled. | `tools`, `exclude_tools`, `no_extensions`, `no_mcp` |
+| `omp` | Reuse a tool setup across multi-step tasks, such as code navigation, editing and browser checks. | `preset`, `profile`, `tools`, `max_cost_usd` |
+| `opencode` | Attach files or use a named agent for LSP-assisted edits. | `files`, `agent`, `variant`, `worktree` |
+| `agy` | Work across directories in an Antigravity sandbox or recover an interrupted conversation. | `add_dirs`, `sandbox`, `mode`, session restore |
+
+See the [orchestrator guide](docs/orchestrator-routing.md) for model selectors, read-only jobs, parallel writes and session recovery.
+
 ## Layout
 
 ```text
