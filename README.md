@@ -115,16 +115,24 @@ Avoid registering an agent's own server inside that agent. The adapters block re
 
 ## Development
 
+[![CI](https://github.com/cwj2001/cli-agents-mcp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/cwj2001/cli-agents-mcp/actions/workflows/ci.yml)
+
+GitHub Actions runs the tests on Linux for pull requests and pushes to `main`. The tests use local CLI fixtures and require no model credentials.
+
 <details>
 <summary><strong>Run the tests from a checkout</strong></summary>
 
 In a virtual environment:
 
 ```sh
-python -m pip install -e . pytest pytest-asyncio
+python -m pip install -e '.[test]'
 python -m pytest -v
 ```
 
 If your MCP client uses a separate `uv tool` installation, run `uv tool install --reinstall .` and restart the server after source changes.
 
 </details>
+
+## License
+
+[MIT](LICENSE) © 2026 cwj2001

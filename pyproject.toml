@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,10 +7,15 @@ name = "cli-agents-mcp"
 version = "0.1.0"
 description = "Lean async MCP servers for orchestrating terminal coding agents (omp, codex, pi, opencode, claude, agy) with live JSONL progress, idle-liveness detection, and session resume."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=2.0.0",
 ]
+
+[project.optional-dependencies]
+test = ["pytest", "pytest-asyncio"]
 
 [project.scripts]
 omp-mcp = "cli_agents_mcp.omp.server:main"
