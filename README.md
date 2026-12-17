@@ -83,7 +83,7 @@ Pass the returned `job_id` to `codex_wait`. When `state` is `done`, look for the
 
 ## Choosing an Agent CLI
 
-Choose the tools and permissions the task needs. Omit `model` to keep the CLI's default, or [select a model explicitly](docs/orchestrator-routing.md#model-selection-is-optional).
+Choose the tools and permissions the task needs. Omit `model` to keep the CLI's default, or [select a model explicitly](docs/orchestrator-routing.md#model-selection-is-optional). See [CLI compatibility](docs/client-configuration.md#cli-compatibility) for the versions and options checked.
 
 | Agent | Server command | A good fit for |
 | --- | --- | --- |
@@ -133,9 +133,9 @@ Avoid registering an agent's own server inside that agent. The adapters block re
 
 [![CI](https://github.com/cwj2001/cli-agents-mcp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/cwj2001/cli-agents-mcp/actions/workflows/ci.yml)
 
-[Contributing](CONTRIBUTING.md) · [Report a bug or request a feature](https://github.com/cwj2001/cli-agents-mcp/issues/new/choose) · [Report a security issue privately](SECURITY.md)
+[Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Report a bug or request a feature](https://github.com/cwj2001/cli-agents-mcp/issues/new/choose) · [Report a security issue privately](SECURITY.md)
 
-GitHub Actions runs the tests on Linux for pull requests and pushes to `main`. The tests use local CLI fixtures and require no model credentials.
+GitHub Actions runs the Linux test suite with local CLI fixtures. A separate job installs the wheel in a clean environment and checks all six MCP servers over stdio. Neither job needs model credentials.
 
 <details>
 <summary><strong>Run the tests from a checkout</strong></summary>

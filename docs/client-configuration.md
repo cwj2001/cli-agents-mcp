@@ -69,6 +69,25 @@ When another client delegates **to** OpenCode, `opencode-mcp` runs `opencode run
 
 `background` and `timeoutSeconds` are Antigravity settings. A negative `timeoutSeconds` such as `-1` disables both connection and tool-call timeouts. It does not disable the job's `idle_timeout_sec`.
 
+## CLI compatibility
+
+The versions below are **observations, not minimum requirements**. On 2026-12-17 we checked `--version` and the relevant `--help` output on Linux. These are the CLIs the adapters launch, not the versions required to use them as MCP clients.
+
+| CLI | Version inspected | Native interface used by the adapter |
+| --- | --- | --- |
+| Codex | `0.177.3` | `exec --json`, `exec review`, `exec resume` |
+| Claude Code | `2.1.346` | `-p --output-format stream-json`, `--include-partial-messages` |
+| Pi | `1.10.0` | `-p --mode json`, `--offline --list-models` |
+| OMP | `19.7.0` | `-p --mode=json --wait-async`, `models --json` |
+| OpenCode | `2.5.1` | `run --standalone --format json`, `models --standalone` |
+| Antigravity | `1.5.32` | `--input-format stream-json --output-format stream-json`, `models` |
+
+- **Real CLI checks** confirm the installed versions and advertised options. They do not establish that an authenticated job, a particular model or every flag combination works.
+- **Fixture tests** exercise command construction, event parsing and job handling using simulated CLI output.
+- **Wheel smoke tests** start the installed MCP servers, check their identities and versions, and list the expected tools. They do not launch the underlying coding CLIs.
+
+If an upgrade breaks a workflow, compare the relevant command's help with this table and [report the version and affected tool](https://github.com/cwj2001/cli-agents-mcp/issues/new/choose) with a redacted error.
+
 ## Troubleshooting
 
 Reload the client after changing its configuration. If the [first task](../README.md#run-a-first-task) fails, check which process could not start:
