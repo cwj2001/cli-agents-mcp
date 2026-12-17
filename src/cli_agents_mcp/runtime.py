@@ -1627,6 +1627,7 @@ class AgentReplay:
     """Text and completion evidence for Pi-style message_end/agent_end streams."""
 
     text: str = ""
+    assistant_seen: bool = False
     terminal: bool | None = None
     stop_reason: str | None = None
     skipped_msg: bool = False
@@ -1636,6 +1637,7 @@ class AgentReplay:
     ident: tuple[int, int] | None = None
 
     def record(self, message: dict[str, Any], text: str) -> None:
+        self.assistant_seen = True
         reason = message.get("stopReason")
         if isinstance(reason, str) and reason:
             self.stop_reason = sanitize_utf8_text(reason)
@@ -1645,10 +1647,11 @@ class AgentReplay:
     def failed_to_recover(self, oversized_msg: bool, oversized_end: bool, live_text: bool) -> bool:
         if self.read_error:
             return True
-        if oversized_msg and (self.skipped_msg or not self.text):
+        # A parsed assistant error can legitimately have empty content.
+        if oversized_msg and (self.skipped_msg or not self.assistant_seen):
             return True
         if oversized_end:
-            return self.terminal is None or not self.text or (self.skipped_agent_end and not live_text)
+            return self.terminal is None or (self.skipped_agent_end and not live_text)
         return False
 
 

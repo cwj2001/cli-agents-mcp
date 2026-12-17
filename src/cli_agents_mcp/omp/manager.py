@@ -1824,8 +1824,7 @@ class OmpJobManager:
                         permanently_unrecoverable = not replay.transient
                         job.telemetry.final_text = ""
                     else:
-                        if replay.text:
-                            job.telemetry.final_text = replay.text
+                        job.telemetry.final_text = replay.text
                         if replay.stop_reason:
                             job.telemetry.stop_reason = replay.stop_reason
                         if replay.terminal is not None:

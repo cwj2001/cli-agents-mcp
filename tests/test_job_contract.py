@@ -183,9 +183,23 @@ async def test_pi_settled_live_answer_survives_oversized_history(tmp_path, monke
     assert result["final_text"] == "Checking the files"
 
 
-@pytest.mark.parametrize("cli", ["opencode", "pi", "omp"])
-async def test_partial_event_log_cannot_restore_earlier_progress(tmp_path, monkeypatch, cli):
-    adapter = {"opencode": opencode_manager, "pi": pi_manager, "omp": omp_manager}[cli]
+@pytest.mark.parametrize("cli", ["pi", "omp"])
+async def test_replay_preserves_empty_error_instead_of_reporting_read_failure(tmp_path, monkeypatch, cli):
+    monkeypatch.setattr(pi_manager if cli == "pi" else omp_manager, "DEFAULT_STREAM_LIMIT", 2048)
+    history = [
+        {"role": "user", "content": "x" * 4096},
+        {"role": "assistant", "stopReason": "error", "content": []},
+    ]
+    result = await run_events(tmp_path, cli, [
+        {"type": "message_end", "message": ASSISTANT},
+        {"type": "agent_end", "messages": history},
+    ])
+    assert result["state"] == "failed" and not result["final_text"]
+    assert result["stop_reason"] == "error"
+    assert "exceeded replay limit" not in result["error"]
+
+
+def break_event_log(monkeypatch, adapter):
     open_artifact = adapter.open_artifact_append
     monkeypatch.setattr(adapter, "DEFAULT_STREAM_LIMIT", 2048)
 
@@ -208,6 +222,24 @@ async def test_partial_event_log_cannot_restore_earlier_progress(tmp_path, monke
         return PartialSpool(f) if filename == "events.jsonl" else f
 
     monkeypatch.setattr(adapter, "open_artifact_append", open_spool)
+
+
+@pytest.mark.parametrize("reason", ["stop", "length"])
+async def test_pi_settled_answer_does_not_depend_on_aggregate_log_write(tmp_path, monkeypatch, reason):
+    break_event_log(monkeypatch, pi_manager)
+    answer = dict(ASSISTANT, stopReason=reason)
+    result = await run_events(tmp_path, "pi", [
+        {"type": "message_end", "message": answer},
+        {"type": "agent_end", "messages": [{"role": "toolResult", "content": "x" * 4096}, answer]},
+        {"type": "agent_settled", "aborted": False},
+    ])
+    assert result["state"] == "done" and result["stop_reason"] == reason
+    assert result["final_text"] == "Checking the files"
+
+
+@pytest.mark.parametrize("cli", ["opencode", "pi", "omp"])
+async def test_partial_event_log_cannot_restore_earlier_progress(tmp_path, monkeypatch, cli):
+    break_event_log(monkeypatch, {"opencode": opencode_manager, "pi": pi_manager, "omp": omp_manager}[cli])
     if cli == "opencode":
         events = [
             OPENCODE_TEXT,
