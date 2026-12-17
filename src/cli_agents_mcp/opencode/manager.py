@@ -88,6 +88,7 @@ READ_ONLY_PERMISSION_MAP: dict[str, Any] = {
 ACTIVE_OR_ORPHAN_STATES = ("running", "orphaned", "orphaned_unverified")
 OPENCODE_SESSION_NEEDLES = (b'"sessionID"',)
 OPENCODE_TEXT_NEEDLES = (b'"type":"text"', b'"type": "text"')
+_STEP_START_NEEDLES = (b'"type":"step_start"', b'"type": "step_start"')
 OPENCODE_NON_TEXT_NEEDLES = (
     b'"type":"tool_use"',
     b'"type": "tool_use"',
@@ -250,9 +251,11 @@ def _opencode_header_is_text(header: bytes) -> bool:
 
 
 def _opencode_replay_header_matches(header: bytes) -> bool:
-    """Match OpenCode 'text' JSONL records while rejecting non-text event types before 'part'."""
+    """Keep text and step boundaries; ignore tool output that embeds an event."""
     cut = header.find(b'"part"')
     scope = header[:cut] if cut != -1 else header
+    if any(marker in scope for marker in _STEP_START_NEEDLES):
+        return True
     if any(ex in scope for ex in OPENCODE_NON_TEXT_NEEDLES):
         return False
     if any(n in scope for n in OPENCODE_TEXT_NEEDLES):
@@ -333,7 +336,7 @@ def _recover_text_from_opencode_events_open_file(fobj: IO[bytes]) -> tuple[str, 
 
     for ev in iter_matching_jsonl_file(
         fobj,
-        OPENCODE_TEXT_NEEDLES,
+        OPENCODE_TEXT_NEEDLES + _STEP_START_NEEDLES,
         max_line_bytes=MAX_REPLAY_MATCH_LINE_BYTES,
         header_filter=_opencode_replay_header_matches,
         oversized_match_needles=OPENCODE_TEXT_NEEDLES,
@@ -342,6 +345,11 @@ def _recover_text_from_opencode_events_open_file(fobj: IO[bytes]) -> tuple[str, 
         on_oversized_match=on_oversized_match,
         on_read_error=on_read_error,
     ):
+        if ev.get("type") == "step_start":
+            last_text = ""
+            last_msg_id = last_part_id = None
+            skipped_oversized_after_last = False
+            continue
         if ev.get("type") != "text":
             continue
         part = ev.get("part")
@@ -1895,7 +1903,9 @@ class OpencodeJobManager:
                     milestone = job.telemetry.apply_event(
                         ev, now=time.time(), started_at=job.started_at
                     )
-                    if ev.get("type") == "text":
+                    if ev.get("type") == "step_start":
+                        oversized_after_final_text = False
+                    elif ev.get("type") == "text":
                         part = ev.get("part")
                         if (
                             isinstance(part, dict)

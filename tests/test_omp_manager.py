@@ -2609,7 +2609,7 @@ async def test_round11_omp_ancestor_guard_transient_eio_and_disk_cancel_terminat
     def transient_eio_of(fobj):
         with fobj:
             pass
-        return omp_manager_mod._Replay(read_error=True, transient=True)
+        return omp_manager_mod.AgentReplay(read_error=True, transient=True)
 
     monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", transient_eio_of)
     j_eio = await mgr.start(prompt="MODE=OVERSIZED_FINAL_RECOVERABLE", cwd=str(tmp_path))
@@ -2703,7 +2703,7 @@ async def test_round12_omp_pid1_ancestor_terminated_reconcile_same_server_eio_re
     def eio_after_skip_of(fobj):
         with fobj:
             pass
-        return omp_manager_mod._Replay(skipped_msg=True, read_error=True, transient=True)
+        return omp_manager_mod.AgentReplay(skipped_msg=True, read_error=True, transient=True)
 
     monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", eio_after_skip_of)
     j_eio = await mgr.start(prompt="MODE=OVERSIZED_FINAL_RECOVERABLE", cwd=str(tmp_path))
@@ -2797,7 +2797,7 @@ async def test_round13_omp_readonly_replay_recovery_eviction_replace_truncate_an
     def transient_eio_of(fobj):
         with fobj:
             pass
-        return omp_manager_mod._Replay(read_error=True, transient=True)
+        return omp_manager_mod.AgentReplay(read_error=True, transient=True)
 
     # 1. Evicted & restarted disk wait() agrees with cached wait() & status() (immutable state="failed"),
     #    recovers final_text read-only with zero retained FDs and zero disk writes!
@@ -2896,7 +2896,7 @@ async def test_round13_omp_readonly_replay_recovery_eviction_replace_truncate_an
     def skipped_ae_after_early_of(fobj):
         with fobj:
             pass
-        return omp_manager_mod._Replay(text="EARLY_PROGRESS", skipped_agent_end=True)
+        return omp_manager_mod.AgentReplay(text="EARLY_PROGRESS", skipped_agent_end=True)
 
     monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", skipped_ae_after_early_of)
     for label_res in (await mgr.wait(j_trunc["job_id"]), await fresh.wait(j_trunc["job_id"])):

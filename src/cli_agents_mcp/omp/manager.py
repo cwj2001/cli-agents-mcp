@@ -29,6 +29,7 @@ from ..runtime import (
     STDERR_MAX_LINE_BYTES,
     STDERR_TAIL_LIMIT,
     TERMINAL_STATES,
+    AgentReplay,
     CrossProcessReservation,
     ProgressCallback,
     atomic_write_artifact_json,
@@ -135,21 +136,9 @@ def _omp_replay_header_matches(header: bytes) -> bool:
     return False
 
 
-@dataclass
-class _Replay:
-    text: str = ""
-    terminal: bool | None = None
-    stop_reason: str | None = None
-    skipped_msg: bool = False
-    skipped_agent_end: bool = False
-    read_error: bool = False
-    transient: bool = False
-    ident: tuple[int, int] | None = None
-
-
-def _recover_text_from_omp_events_open_file(fobj: IO[bytes]) -> _Replay:
+def _recover_text_from_omp_events_open_file(fobj: IO[bytes]) -> AgentReplay:
     """Recover text and completion evidence from the same bounded event stream."""
-    replay = _Replay()
+    replay = AgentReplay()
 
     def on_oversized_match(prefix: bytes) -> None:
         if b'"agent_end"' in prefix:
@@ -175,27 +164,19 @@ def _recover_text_from_omp_events_open_file(fobj: IO[bytes]) -> _Replay:
     ):
         ev_type = ev.get("type")
         if ev_type in ("agent_start", "turn_start"):
-            replay = _Replay()
+            replay = AgentReplay()
         elif ev_type == "agent_end":
             replay.terminal = bool(ev.get("isTerminal", True))
             messages = ev.get("messages")
-            txt = extract_final_text(messages)
-            if txt:
-                replay.text = txt
-                replay.skipped_msg = replay.skipped_agent_end = False
             if isinstance(messages, list):
                 for msg in reversed(messages):
                     if isinstance(msg, dict) and msg.get("role") == "assistant":
-                        replay.stop_reason = msg.get("stopReason") or replay.stop_reason
+                        replay.record(msg, extract_final_text(messages))
                         break
         elif ev_type == "message_end":
             msg = ev.get("message")
             if isinstance(msg, dict) and msg.get("role") == "assistant":
-                replay.stop_reason = msg.get("stopReason")
-                txt = extract_text_from_content(msg.get("content"))
-                if txt:
-                    replay.text = txt
-                    replay.skipped_msg = replay.skipped_agent_end = False
+                replay.record(msg, extract_text_from_content(msg.get("content")))
     if replay.read_error:
         replay.text = ""
     return replay
@@ -289,34 +270,34 @@ def _recover_text_from_omp_events_worker(
     pinned_dir_fd: int | None = None,
     expected_ident: tuple[int, int] | None = None,
     min_size: int | None = None,
-) -> _Replay:
+) -> AgentReplay:
     """Open events.jsonl only once executing in the worker thread (zero FDs held while queued)."""
     if cancelled[0]:
-        return _Replay()
+        return AgentReplay()
     ev_fd, open_transient = _open_events_for_replay(state_root, job_id, pinned_dir_fd)
     if ev_fd is None:
         expected_present = expected_ident is not None or (min_size is not None and min_size != 0)
-        return _Replay(read_error=open_transient or expected_present, transient=open_transient)
+        return AgentReplay(read_error=open_transient or expected_present, transient=open_transient)
     read_ident: tuple[int, int] | None = None
     try:
         st = os.fstat(ev_fd)
         if not stat.S_ISREG(st.st_mode):
             os.close(ev_fd)
-            return _Replay(read_error=True)
+            return AgentReplay(read_error=True)
         read_ident = (st.st_dev, st.st_ino)
         if expected_ident is not None and read_ident != expected_ident:
             os.close(ev_fd)
-            return _Replay(read_error=True)
+            return AgentReplay(read_error=True)
         if min_size is not None and (min_size < 0 or st.st_size < min_size):
             os.close(ev_fd)
-            return _Replay(read_error=True)
+            return AgentReplay(read_error=True)
     except OSError as exc:
         try:
             os.close(ev_fd)
         except OSError:
             pass
         is_transient = exc.errno not in _PERMANENT_OPEN_ERRNOS
-        return _Replay(read_error=True, transient=is_transient)
+        return AgentReplay(read_error=True, transient=is_transient)
     try:
         fobj = os.fdopen(ev_fd, "rb")
     except BaseException:
@@ -337,7 +318,7 @@ async def _recover_text_from_omp_events_async(
     pinned_dir_fd: int | None = None,
     expected_ident: tuple[int, int] | None = None,
     min_size: int | None = None,
-) -> _Replay:
+) -> AgentReplay:
     cancelled = [False]
     try:
         return await asyncio.to_thread(
@@ -556,7 +537,7 @@ class OmpJobManager:
         expected_ident: tuple[int, int] | None = None,
         min_size: int | None = None,
         allow_during_shutdown: bool = False,
-    ) -> _Replay:
+    ) -> AgentReplay:
         if self._shutting_down and not allow_during_shutdown:
             raise RuntimeError("OmpJobManager is shutting down; refusing new replay.")
         tracked_job = job
@@ -594,7 +575,7 @@ class OmpJobManager:
                     tracked_job.close_dir_fd()
                     self._evict_old_terminal_jobs()
 
-        def _run_worker() -> _Replay:
+        def _run_worker() -> AgentReplay:
             started[0] = True
             try:
                 return _recover_text_from_omp_events_worker(
@@ -617,7 +598,7 @@ class OmpJobManager:
 
         task = asyncio.create_task(asyncio.to_thread(_run_worker))
 
-        def _on_task_done(t: asyncio.Task[_Replay]) -> None:
+        def _on_task_done(t: asyncio.Task[AgentReplay]) -> None:
             if not t.cancelled():
                 t.exception()
             if not started[0]:
@@ -1581,6 +1562,9 @@ class OmpJobManager:
             if kind == "message_end":
                 oversized_msg_after_final_text = True
             elif kind == "agent_end":
+                # A prior turn_end cannot certify an agent_end we did not parse.
+                job.telemetry.phase = "awaiting_replay"
+                job.telemetry.is_terminal = False
                 oversized_agent_end_after_final_text = True
             elif b'"message_end"' in prefix and b'"role"' not in prefix:
                 # Content-first message_end pushed "role" past prefix; conservatively trigger replay.
@@ -1832,17 +1816,15 @@ class OmpJobManager:
                             allow_during_shutdown=True,
                         )
                     else:
-                        replay = _Replay(read_error=True)
-                    lost_msg = oversized_msg_after_final_text and (replay.skipped_msg or not replay.text)
-                    lost_end = oversized_agent_end_after_final_text and not has_live_text and (
-                        replay.skipped_agent_end or not replay.text
-                    )
-                    if lost_msg or lost_end or (replay.read_error and not has_live_text):
+                        replay = AgentReplay(read_error=True)
+                    if replay.failed_to_recover(
+                        oversized_msg_after_final_text, oversized_agent_end_after_final_text, has_live_text
+                    ):
                         unrecovered_oversized = True
                         job.replay_read_failed = replay.transient
                         permanently_unrecoverable = not replay.transient
                         job.telemetry.final_text = ""
-                    elif not replay.read_error:
+                    else:
                         if replay.text:
                             job.telemetry.final_text = replay.text
                         if replay.stop_reason:
@@ -2486,7 +2468,7 @@ class OmpJobManager:
                 self._evict_old_terminal_jobs()
                 return {
                     "job_id": job.job_id,
-                    "session_id": job.session_id,
+                    "session_id": job.telemetry.session_id,
                     "state": job.state,
                     "terminated": True,
                     "message": "Cleaned up surviving child process group.",
@@ -2494,7 +2476,7 @@ class OmpJobManager:
             if outcome == "still_alive":
                 return {
                     "job_id": job.job_id,
-                    "session_id": job.session_id,
+                    "session_id": job.telemetry.session_id,
                     "state": "orphaned",
                     "terminated": False,
                     "remaining_pids": remaining,
@@ -2502,7 +2484,7 @@ class OmpJobManager:
                 }
             return {
                 "job_id": job.job_id,
-                "session_id": job.session_id,
+                "session_id": job.telemetry.session_id,
                 "state": "orphaned_unverified",
                 "terminated": False,
                 "remaining_pids": remaining,
@@ -2515,7 +2497,7 @@ class OmpJobManager:
             await job.done_event.wait()
             return {
                 "job_id": job.job_id,
-                "session_id": job.session_id,
+                "session_id": job.telemetry.session_id,
                 "state": job.state,
                 "terminated": job.terminated,
                 "elapsed_sec": round(max(0.0, (job.finished_at or time.time()) - job.started_at), 1),
@@ -2534,7 +2516,7 @@ class OmpJobManager:
         await job.done_event.wait()
         return {
             "job_id": job.job_id,
-            "session_id": job.session_id,
+            "session_id": job.telemetry.session_id,
             "state": job.state,
             "terminated": job.terminated,
             "elapsed_sec": round(max(0.0, (job.finished_at or time.time()) - job.started_at), 1),

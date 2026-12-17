@@ -14,6 +14,7 @@ from cli_agents_mcp.codex.manager import CodexJobManager
 from cli_agents_mcp.omp import manager as omp_manager
 from cli_agents_mcp.omp.manager import OmpJobManager
 from cli_agents_mcp.opencode.manager import OpencodeJobManager
+from cli_agents_mcp.pi import manager as pi_manager
 from cli_agents_mcp.pi.manager import PiJobManager
 
 ADAPTERS = {
@@ -106,6 +107,54 @@ async def test_omp_replayed_end_checks_terminal_flag_after_large_payload(tmp_pat
         assert result["final_text"] == "Checking the files"
 
 
+async def test_opencode_empty_last_step_does_not_reuse_tool_progress(tmp_path):
+    result = await run_events(tmp_path, "opencode", [
+        {"type": "step_start", "part": {"messageID": "first"}},
+        OPENCODE_TEXT,
+        {"type": "step_finish", "part": {"reason": "tool-calls"}},
+        {"type": "step_start", "part": {"messageID": "second"}},
+        {"type": "step_finish", "part": {"reason": "stop"}},
+    ])
+    assert result["state"] == "failed"
+    assert not result["final_text"]
+
+
+async def test_omp_unreadable_agent_end_overrides_intermediate_turn(tmp_path, monkeypatch):
+    monkeypatch.setattr(omp_manager, "DEFAULT_STREAM_LIMIT", 2048)
+
+    def fail_replay(stream):
+        stream.close()
+        return runtime.AgentReplay(read_error=True, transient=True)
+
+    monkeypatch.setattr(omp_manager, "_recover_text_from_omp_events_open_file", fail_replay)
+    result = await run_events(tmp_path, "omp", [
+        {"type": "message_end", "message": ASSISTANT},
+        {"type": "turn_end"},
+        {"type": "agent_end", "messages": [{"role": "user", "content": "x" * 8192}], "isTerminal": False},
+    ])
+    assert result["state"] == "failed"
+
+
+@pytest.mark.parametrize("retry", [False, True])
+async def test_pi_oversized_agent_end_without_settled(tmp_path, monkeypatch, retry):
+    monkeypatch.setattr(pi_manager, "DEFAULT_STREAM_LIMIT", 2048)
+    messages = [{"role": "user", "content": "x" * 8192}, dict(ASSISTANT, stopReason="stop")]
+    result = await run_events(tmp_path, "pi", [{"type": "agent_end", "messages": messages, "willRetry": retry}])
+    assert result["state"] == ("failed" if retry else "done")
+    assert result["stop_reason"] == "stop"
+
+
+async def test_pi_replayed_error_remains_a_failure_after_settled(tmp_path, monkeypatch):
+    monkeypatch.setattr(pi_manager, "DEFAULT_STREAM_LIMIT", 2048)
+    message = dict(ASSISTANT, stopReason="error", errorMessage="request failed", content="x" * 8192)
+    result = await run_events(tmp_path, "pi", [
+        {"type": "message_end", "message": message},
+        {"type": "agent_end", "messages": []},
+        {"type": "agent_settled", "aborted": False},
+    ])
+    assert result["state"] == "failed" and result["stop_reason"] == "error"
+
+
 @pytest.mark.parametrize("cli", ["claude", "omp", "pi"])
 async def test_restart_without_session_does_not_offer_restore(tmp_path, cli):
     mgr = local_manager(cli, tmp_path, "import sys; sys.stdin.read()")
@@ -140,6 +189,18 @@ async def test_stall_before_session_start_does_not_promise_recovery(tmp_path, cl
         assert result["session_id"] is None
         assert f"{cli}_resume" not in result["error"]
         assert "start a new job" in result["error"]
+    finally:
+        await mgr.shutdown()
+
+
+async def test_omp_cancel_before_session_event_returns_no_session(tmp_path):
+    mgr = local_manager("omp", tmp_path, "import signal; signal.pause()")
+    try:
+        started = await mgr.start(cwd=str(tmp_path), prompt="Inspect")
+        result = await mgr.cancel(started["job_id"])
+        assert result["state"] == "cancelled" and result["session_id"] is None
+        with pytest.raises(ValueError, match="No OMP session ID"):
+            await mgr.resume(job_id=started["job_id"], mode="restore")
     finally:
         await mgr.shutdown()
 

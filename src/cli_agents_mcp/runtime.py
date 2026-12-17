@@ -16,6 +16,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, TypeVar
 
@@ -1619,6 +1620,37 @@ def close_subprocess_read_pipes(proc: asyncio.subprocess.Process) -> None:
 
 
 _close_subprocess_read_pipes = close_subprocess_read_pipes
+
+
+@dataclass
+class AgentReplay:
+    """Text and completion evidence for Pi-style message_end/agent_end streams."""
+
+    text: str = ""
+    terminal: bool | None = None
+    stop_reason: str | None = None
+    skipped_msg: bool = False
+    skipped_agent_end: bool = False
+    read_error: bool = False
+    transient: bool = False
+    ident: tuple[int, int] | None = None
+
+    def record(self, message: dict[str, Any], text: str) -> None:
+        reason = message.get("stopReason")
+        if isinstance(reason, str) and reason:
+            self.stop_reason = sanitize_utf8_text(reason)
+        if text:
+            self.text = text
+            self.skipped_msg = self.skipped_agent_end = False
+
+    def failed_to_recover(self, oversized_msg: bool, oversized_end: bool, live_text: bool) -> bool:
+        if self.read_error:
+            return True
+        if oversized_msg and (self.skipped_msg or not self.text):
+            return True
+        if oversized_end:
+            return self.terminal is None or (not live_text and (self.skipped_agent_end or not self.text))
+        return False
 
 
 async def iter_stream_lines(
