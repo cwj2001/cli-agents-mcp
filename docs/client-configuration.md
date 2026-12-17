@@ -84,7 +84,7 @@ The versions below are **observations, not minimum requirements**. On 2026-12-17
 
 - **Real CLI checks** confirm the installed versions and advertised options. They do not establish that an authenticated job, a particular model or every flag combination works.
 - **Fixture tests** exercise command construction, event parsing and job handling using simulated CLI output.
-- **Wheel smoke tests** start the installed MCP servers, check their identities and versions, and list the expected tools. They do not launch the underlying coding CLIs.
+- **Wheel smoke tests** call all 37 tools on the installed servers over stdio. They check model discovery, the job lifecycle, Codex review and invalid arguments using local CLI fixtures, without contacting model providers.
 
 If an upgrade breaks a workflow, compare the relevant command's help with this table and [report the version and affected tool](https://github.com/cwj2001/cli-agents-mcp/issues/new/choose) with a redacted error.
 
@@ -95,3 +95,5 @@ Reload the client after changing its configuration. If the [first task](../READM
 - **The client cannot launch the server.** Run `command -v codex-mcp` in the installation environment. If the client has a different `PATH`, use the absolute path it prints as the server command.
 - **The server cannot launch the agent.** Run `command -v codex` and check that the CLI is configured for the server's user. If necessary, set `CODEX_BIN` in the server process environment to the absolute path of `codex`, not `codex-mcp`. The other overrides are `CLAUDE_BIN`, `PI_BIN`, `OMP_BIN`, `OPENCODE_BIN` and `AGY_BIN`.
 - **The client times out during a wait.** Check the original job with `<cli>_status` before starting another one. Adjust the client's tool-call timeout for long waits; changing `idle_timeout_sec` only affects how the server handles a silent job.
+- **The job was cancelled when the client disconnected.** A stdio server owns its child processes. If the client stops that server, the server shuts down active jobs. Reconnect and check the original ID before [resuming](orchestrator-routing.md#waiting-and-resuming).
+- **The CLI works in a terminal but cannot reach the provider through MCP.** Check whether the client passes the proxy variables your CLI needs to the server. Do not put proxy credentials in shared project settings.

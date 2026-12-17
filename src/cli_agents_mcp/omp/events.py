@@ -177,14 +177,11 @@ def extract_text_from_content(content: Any) -> str:
 
 
 def extract_final_text(messages: Any) -> str:
-    """Extract the last assistant text response from an agent_end messages list."""
-    if not isinstance(messages, list):
-        return ""
-    for msg in reversed(messages):
-        if isinstance(msg, dict) and msg.get("role") == "assistant":
-            txt = extract_text_from_content(msg.get("content"))
-            if txt:
-                return txt
+    """Only the last assistant message can supply the final response."""
+    if isinstance(messages, list):
+        for msg in reversed(messages):
+            if isinstance(msg, dict) and msg.get("role") == "assistant":
+                return extract_text_from_content(msg.get("content"))
     return ""
 
 
@@ -241,6 +238,12 @@ class OmpTelemetry:
             if isinstance(sid, str) and sid:
                 self.session_id = sanitize_utf8_text(sid)
             return None
+
+        if ev_type in ("agent_start", "turn_start"):
+            self.is_terminal = False
+            self.final_text = ""
+            self.last_text_preview = ""
+            self.stop_reason = None
 
         if ev_type == "agent_start":
             self.phase = "starting"
@@ -367,10 +370,8 @@ class OmpTelemetry:
                     cost = usage.get("cost")
                     if isinstance(cost, dict):
                         self.cost_usd += safe_float(cost.get("total"))
-                txt = extract_text_from_content(message.get("content"))
-                if txt:
-                    self.final_text = txt
-                    self.last_text_preview = truncate_text(txt, TEXT_PREVIEW_LIMIT)
+                self.final_text = extract_text_from_content(message.get("content"))
+                self.last_text_preview = truncate_text(self.final_text, TEXT_PREVIEW_LIMIT)
             return None
 
         if ev_type == "turn_end":
@@ -380,10 +381,15 @@ class OmpTelemetry:
         if ev_type == "agent_end":
             self.is_terminal = bool(ev.get("isTerminal", True))
             self.phase = "finished" if self.is_terminal else "waiting_async"
-            txt = extract_final_text(ev.get("messages"))
-            if txt:
-                self.final_text = txt
-                self.last_text_preview = truncate_text(txt, TEXT_PREVIEW_LIMIT)
+            messages = ev.get("messages")
+            if isinstance(messages, list):
+                for message in reversed(messages):
+                    if isinstance(message, dict) and message.get("role") == "assistant":
+                        if message.get("stopReason"):
+                            self.stop_reason = sanitize_utf8_text(str(message["stopReason"]))
+                        self.final_text = extract_text_from_content(message.get("content"))
+                        self.last_text_preview = truncate_text(self.final_text, TEXT_PREVIEW_LIMIT)
+                        break
             label = "agent_end" if self.is_terminal else "agent_end (waiting_async)"
             self._record_event(elapsed, label)
             return label

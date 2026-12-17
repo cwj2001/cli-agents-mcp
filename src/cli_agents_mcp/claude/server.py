@@ -74,8 +74,8 @@ async def claude_start(
     """Start a non-blocking `claude -p --output-format stream-json` job and return job_id immediately.
 
     Pass prompt verbatim (no boilerplate). Use model alias ('sonnet', 'opus', 'haiku') or full model name,
-    and effort in {low,medium,high,xhigh,max}. Set read_only=True for code review/analysis (forces
-    permission_mode='plan', tools='Read,Grep,Glob', disableAllHooks, and MCP disabled). idle_timeout_sec kills only
+    and effort in {low,medium,high,xhigh,max}. For read_only=True omit tools, allowed_tools and
+    permission_mode. It selects plan with Read,Grep,Glob, disables hooks and blocks MCP. idle_timeout_sec kills only
     on prolonged silence (0 disables); there is no hard wall-clock timeout.
     """
     return await _get_manager(ctx).start(

@@ -135,6 +135,10 @@ class OpencodeTelemetry:
 
         if ev_type == "step_start":
             self.turns += 1
+            self.final_text = ""
+            self.last_text_preview = ""
+            self._last_text_part_id = self._last_text_message_id = None
+            self.stop_reason = None
             self.phase = "turn_start"
             msg = f"turn {self.turns} started"
             self._record_event(elapsed, msg)

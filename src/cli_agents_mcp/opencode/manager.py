@@ -66,6 +66,7 @@ from ..runtime import (
     verify_artifact_path_matches_fd,
     verify_path_matches_ident,
     wait_for_leader_exit,
+    wait_for_models,
 )
 from .events import OpencodeTelemetry
 
@@ -87,6 +88,7 @@ READ_ONLY_PERMISSION_MAP: dict[str, Any] = {
 ACTIVE_OR_ORPHAN_STATES = ("running", "orphaned", "orphaned_unverified")
 OPENCODE_SESSION_NEEDLES = (b'"sessionID"',)
 OPENCODE_TEXT_NEEDLES = (b'"type":"text"', b'"type": "text"')
+_STEP_START_NEEDLES = (b'"type":"step_start"', b'"type": "step_start"')
 OPENCODE_NON_TEXT_NEEDLES = (
     b'"type":"tool_use"',
     b'"type": "tool_use"',
@@ -249,9 +251,11 @@ def _opencode_header_is_text(header: bytes) -> bool:
 
 
 def _opencode_replay_header_matches(header: bytes) -> bool:
-    """Match OpenCode 'text' JSONL records while rejecting non-text event types before 'part'."""
+    """Keep text and step boundaries; ignore tool output that embeds an event."""
     cut = header.find(b'"part"')
     scope = header[:cut] if cut != -1 else header
+    if any(marker in scope for marker in _STEP_START_NEEDLES):
+        return True
     if any(ex in scope for ex in OPENCODE_NON_TEXT_NEEDLES):
         return False
     if any(n in scope for n in OPENCODE_TEXT_NEEDLES):
@@ -332,7 +336,7 @@ def _recover_text_from_opencode_events_open_file(fobj: IO[bytes]) -> tuple[str, 
 
     for ev in iter_matching_jsonl_file(
         fobj,
-        OPENCODE_TEXT_NEEDLES,
+        OPENCODE_TEXT_NEEDLES + _STEP_START_NEEDLES,
         max_line_bytes=MAX_REPLAY_MATCH_LINE_BYTES,
         header_filter=_opencode_replay_header_matches,
         oversized_match_needles=OPENCODE_TEXT_NEEDLES,
@@ -341,6 +345,11 @@ def _recover_text_from_opencode_events_open_file(fobj: IO[bytes]) -> tuple[str, 
         on_oversized_match=on_oversized_match,
         on_read_error=on_read_error,
     ):
+        if ev.get("type") == "step_start":
+            last_text = ""
+            last_msg_id = last_part_id = None
+            skipped_oversized_after_last = False
+            continue
         if ev.get("type") != "text":
             continue
         part = ev.get("part")
@@ -1189,7 +1198,7 @@ class OpencodeJobManager:
         self._model_tasks.add(task)
         task.add_done_callback(self._model_tasks.discard)
         try:
-            rc, out_b, err_b = await asyncio.wait_for(task, timeout=20.0)
+            rc, out_b, err_b = await wait_for_models("opencode", task)
         except BaseException:
             if not task.done():
                 task.cancel()
@@ -1894,7 +1903,9 @@ class OpencodeJobManager:
                     milestone = job.telemetry.apply_event(
                         ev, now=time.time(), started_at=job.started_at
                     )
-                    if ev.get("type") == "text":
+                    if ev.get("type") == "step_start":
+                        oversized_after_final_text = False
+                    elif ev.get("type") == "text":
                         part = ev.get("part")
                         if (
                             isinstance(part, dict)
@@ -2033,7 +2044,7 @@ class OpencodeJobManager:
             unrecovered_oversized = False
             permanently_unrecoverable = False
             streamed = job.telemetry.final_text
-            if oversized_after_final_text and not job.spool_complete:
+            if not job.spool_complete and (oversized_after_final_text or not streamed):
                 unrecovered_oversized = True
                 permanently_unrecoverable = True
                 job.telemetry.final_text = ""
@@ -2117,7 +2128,11 @@ class OpencodeJobManager:
                         f"or spool was incomplete/unreadable; inspect raw log at {job.events_path}."
                     )
                 elif exit_code == 0 and job.telemetry.phase != "failed":
-                    job.state = "done"
+                    if job.telemetry.phase == "finished" and job.telemetry.final_text:
+                        job.state = "done"
+                    else:
+                        job.state = "failed"
+                        job.error = "OpenCode exited without a complete assistant response."
                 else:
                     job.state = "failed"
                     reason = job.telemetry.error_message or " | ".join(list(job.stderr_tail)[-3:])
@@ -2321,6 +2336,7 @@ class OpencodeJobManager:
             "session_id": meta.get("session_id") or tel.get("session_id"),
             "kind": meta.get("kind"),
             "state": meta["state"],
+            "terminated": meta.get("terminated"),
             "exit_code": meta.get("exit_code"),
             "model": meta.get("requested_model"),
             "variant": meta.get("requested_variant"),
@@ -2456,6 +2472,7 @@ class OpencodeJobManager:
                 "session_id": meta.get("session_id") or tel.get("session_id"),
                 "kind": meta.get("kind"),
                 "state": meta["state"],
+                "terminated": meta.get("terminated"),
                 "cwd": meta.get("cwd"),
                 "model": meta.get("requested_model"),
                 "variant": meta.get("requested_variant"),

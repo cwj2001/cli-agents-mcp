@@ -16,10 +16,12 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, TypeVar
 
 DEFAULT_IDLE_TIMEOUT_SEC = 600
+MODEL_DISCOVERY_TIMEOUT_SEC = 20.0
 DEFAULT_STREAM_LIMIT = 16 * 1024 * 1024  # 16 MiB cap per parsed JSONL line
 MAX_REPLAY_MATCH_LINE_BYTES = 64 * 1024 * 1024  # 64 MiB cap per matching replay record
 STDERR_MAX_LINE_BYTES = 16 * 1024
@@ -44,6 +46,36 @@ SAFE_LOCK_KEY_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 
 ProgressCallback = Callable[[int, str], Awaitable[None]]
+_T = TypeVar("_T")
+
+
+async def wait_for_models(cli: str, query: Awaitable[_T]) -> _T:
+    """Bound a whole discovery request, including any concurrent config lookup."""
+    try:
+        return await asyncio.wait_for(query, timeout=MODEL_DISCOVERY_TIMEOUT_SEC)
+    except TimeoutError as exc:
+        raise TimeoutError(f"{cli} model discovery timed out after {MODEL_DISCOVERY_TIMEOUT_SEC:g}s") from exc
+
+
+def resolve_add_dirs(cwd: Path, add_dirs: list[str] | None) -> list[str] | None:
+    """Resolve additional directories against the job, not the MCP server."""
+    if add_dirs is None:
+        return None
+    resolved = []
+    for entry in add_dirs:
+        if not isinstance(entry, str) or not entry.strip():
+            raise ValueError("add_dirs entries must be non-empty directory paths.")
+        directory = (cwd / Path(entry).expanduser()).resolve()
+        if not directory.is_dir():
+            raise ValueError(f"add_dirs entry does not exist or is not a directory: {directory}")
+        resolved.append(str(directory))
+    return resolved
+
+
+def restore_hint(cli: str, job_id: str, session_id: str | None) -> str:
+    if not session_id:
+        return "No session ID recorded. Check CLI startup and start a new job."
+    return f"Try {cli}_resume(job_id='{job_id}', mode='restore') to continue."
 
 
 def sanitize_utf8_text(text: str) -> str:
@@ -1588,6 +1620,39 @@ def close_subprocess_read_pipes(proc: asyncio.subprocess.Process) -> None:
 
 
 _close_subprocess_read_pipes = close_subprocess_read_pipes
+
+
+@dataclass
+class AgentReplay:
+    """Text and completion evidence for Pi-style message_end/agent_end streams."""
+
+    text: str = ""
+    assistant_seen: bool = False
+    terminal: bool | None = None
+    stop_reason: str | None = None
+    skipped_msg: bool = False
+    skipped_agent_end: bool = False
+    read_error: bool = False
+    transient: bool = False
+    ident: tuple[int, int] | None = None
+
+    def record(self, message: dict[str, Any], text: str) -> None:
+        self.assistant_seen = True
+        reason = message.get("stopReason")
+        if isinstance(reason, str) and reason:
+            self.stop_reason = sanitize_utf8_text(reason)
+        self.text = text
+        self.skipped_msg = self.skipped_agent_end = False
+
+    def failed_to_recover(self, oversized_msg: bool, oversized_end: bool, live_text: bool) -> bool:
+        if self.read_error:
+            return True
+        # A parsed assistant error can legitimately have empty content.
+        if oversized_msg and (self.skipped_msg or not self.assistant_seen):
+            return True
+        if oversized_end:
+            return self.terminal is None or (self.skipped_agent_end and not live_text)
+        return False
 
 
 async def iter_stream_lines(

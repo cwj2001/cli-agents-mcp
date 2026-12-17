@@ -28,6 +28,7 @@ from ..runtime import (
     STDERR_MAX_LINE_BYTES,
     STDERR_TAIL_LIMIT,
     TERMINAL_STATES,
+    AgentReplay,
     CrossProcessReservation,
     ProgressCallback,
     atomic_write_artifact_json,
@@ -55,6 +56,7 @@ from ..runtime import (
     parse_events_ident,
     read_artifact_text,
     resolve_binary,
+    restore_hint,
     sanitize_utf8_text,
     stat_regular_ident_at,
     state_id_from_fd,
@@ -66,6 +68,7 @@ from ..runtime import (
     verify_artifact_path_matches_fd,
     verify_path_matches_ident,
     wait_for_leader_exit,
+    wait_for_models,
 )
 from .events import PiTelemetry, extract_final_text, extract_text_from_content
 
@@ -82,7 +85,8 @@ SAFE_SETTINGS_KEYS = (
     "enabledModels",
 )
 PI_SESSION_NEEDLES = (b'"session"',)
-PI_TEXT_NEEDLES = (b'"agent_end"', b'"message_end"')
+_TURN_STARTS = (b'"agent_start"', b'"turn_start"')
+PI_TEXT_NEEDLES = (b'"agent_end"', b'"message_end"', *_TURN_STARTS)
 PI_ASSISTANT_ROLE_NEEDLES = (b'"role":"assistant"', b'"role": "assistant"')
 PI_NON_ASSISTANT_ROLE_NEEDLES = (
     b'"role":"toolResult"',
@@ -135,7 +139,7 @@ def _classify_pi_oversized_prefix(prefix: bytes) -> str | None:
 
 def _pi_replay_header_matches(header: bytes) -> bool:
     """Match agent_end (even if messages contain user/toolResult) and non-user/toolResult message_end."""
-    if b'"agent_end"' in header:
+    if b'"agent_end"' in header or any(marker in header for marker in _TURN_STARTS):
         return True
     if b'"message_end"' in header:
         return _pi_message_end_role(header) not in ("toolResult", "user", "non_assistant")
@@ -182,26 +186,20 @@ def _recover_session_id_from_events_fd(
     return None
 
 
-def _recover_text_from_pi_events_open_file(fobj: IO[bytes]) -> tuple[str, bool, bool, bool]:
-    """Recover final assistant text from an owned events.jsonl file in bounded memory.
-
-    Returns (last_text, skipped_assistant_msg_after_last, skipped_agent_end_after_last, read_error).
-    """
-    last_text = ""
-    skipped_msg_after_last = False
-    skipped_agent_end_after_last = False
-    read_error = False
+def _recover_text_from_pi_events_open_file(fobj: IO[bytes]) -> AgentReplay:
+    """Replay the last Pi turn, including retries and failed assistant messages."""
+    replay = AgentReplay()
 
     def on_oversized_match(prefix: bytes) -> None:
-        nonlocal skipped_msg_after_last, skipped_agent_end_after_last
         if b'"agent_end"' in prefix:
-            skipped_agent_end_after_last = True
+            replay.skipped_agent_end = True
+            replay.terminal = None
         elif b'"message_end"' in prefix:
-            skipped_msg_after_last = True
+            replay.skipped_msg = True
 
     def on_read_error(_exc: OSError) -> None:
-        nonlocal read_error
-        read_error = True
+        replay.read_error = True
+        replay.transient = True
 
     for ev in iter_matching_jsonl_file(
         fobj,
@@ -213,23 +211,23 @@ def _recover_text_from_pi_events_open_file(fobj: IO[bytes]) -> tuple[str, bool, 
         on_read_error=on_read_error,
     ):
         ev_type = ev.get("type")
-        if ev_type == "agent_end":
-            txt = extract_final_text(ev.get("messages"))
-            if txt:
-                last_text = txt
-                skipped_msg_after_last = False
-                skipped_agent_end_after_last = False
+        if ev_type in ("agent_start", "turn_start"):
+            replay = AgentReplay()
+        elif ev_type == "agent_end":
+            replay.terminal = not ev.get("willRetry", False)
+            messages = ev.get("messages")
+            if isinstance(messages, list):
+                for msg in reversed(messages):
+                    if isinstance(msg, dict) and msg.get("role") == "assistant":
+                        replay.record(msg, extract_text_from_content(msg.get("content")))
+                        break
         elif ev_type == "message_end":
             msg = ev.get("message")
             if isinstance(msg, dict) and msg.get("role") == "assistant":
-                txt = extract_text_from_content(msg.get("content"))
-                if txt:
-                    last_text = txt
-                    skipped_msg_after_last = False
-                    skipped_agent_end_after_last = False
-    if read_error:
-        return "", skipped_msg_after_last, skipped_agent_end_after_last, True
-    return last_text, skipped_msg_after_last, skipped_agent_end_after_last, False
+                replay.record(msg, extract_text_from_content(msg.get("content")))
+    if replay.read_error:
+        replay.text = ""
+    return replay
 
 
 def _open_events_for_replay(
@@ -317,39 +315,34 @@ def _recover_text_from_pi_events_worker(
     pinned_dir_fd: int | None = None,
     expected_ident: tuple[int, int] | None = None,
     min_size: int | None = None,
-) -> tuple[str, bool, bool, bool, bool, tuple[int, int] | None]:
-    """Open events.jsonl only once executing in the worker thread (zero FDs held while queued).
-
-    Returns (text, skipped_msg, skipped_agent_end, read_err, transient_err, read_ident).
-    """
+) -> AgentReplay:
+    """Open events.jsonl only once executing in the worker thread (zero FDs held while queued)."""
     if cancelled[0]:
-        return "", False, False, False, False, None
+        return AgentReplay()
     ev_fd, open_transient = _open_events_for_replay(state_root, job_id, pinned_dir_fd)
     if ev_fd is None:
-        if open_transient:
-            return "", False, False, True, True, None
         expected_present = expected_ident is not None or (min_size is not None and min_size != 0)
-        return "", False, False, expected_present, False, None
+        return AgentReplay(read_error=open_transient or expected_present, transient=open_transient)
     read_ident: tuple[int, int] | None = None
     try:
         st = os.fstat(ev_fd)
         if not stat.S_ISREG(st.st_mode):
             os.close(ev_fd)
-            return "", False, False, True, False, None
+            return AgentReplay(read_error=True)
         read_ident = (st.st_dev, st.st_ino)
         if expected_ident is not None and read_ident != expected_ident:
             os.close(ev_fd)
-            return "", False, False, True, False, None
+            return AgentReplay(read_error=True)
         if min_size is not None and (min_size < 0 or st.st_size < min_size):
             os.close(ev_fd)
-            return "", False, False, True, False, None
+            return AgentReplay(read_error=True)
     except OSError as exc:
         try:
             os.close(ev_fd)
         except OSError:
             pass
         is_transient = exc.errno not in _PERMANENT_OPEN_ERRNOS
-        return "", False, False, True, is_transient, None
+        return AgentReplay(read_error=True, transient=is_transient)
     try:
         fobj = os.fdopen(ev_fd, "rb")
     except BaseException:
@@ -358,8 +351,9 @@ def _recover_text_from_pi_events_worker(
         except OSError:
             pass
         raise
-    text, skipped_msg, skipped_ae, read_err = _recover_text_from_pi_events_open_file(fobj)
-    return text, skipped_msg, skipped_ae, read_err, read_err, read_ident
+    replay = _recover_text_from_pi_events_open_file(fobj)
+    replay.ident = read_ident
+    return replay
 
 
 def _parse_list_models_table(raw_output: str) -> list[dict[str, Any]]:
@@ -607,7 +601,7 @@ class PiJobManager:
         expected_ident: tuple[int, int] | None = None,
         min_size: int | None = None,
         allow_during_shutdown: bool = False,
-    ) -> tuple[str, bool, bool, bool, bool, tuple[int, int] | None]:
+    ) -> AgentReplay:
         if self._shutting_down and not allow_during_shutdown:
             raise RuntimeError("PiJobManager is shutting down; refusing new replay.")
         tracked_job = job
@@ -645,7 +639,7 @@ class PiJobManager:
                     tracked_job.close_dir_fd()
                     self._evict_old_terminal_jobs()
 
-        def _run_worker() -> tuple[str, bool, bool, bool, bool, tuple[int, int] | None]:
+        def _run_worker() -> AgentReplay:
             started[0] = True
             try:
                 return _recover_text_from_pi_events_worker(
@@ -666,13 +660,9 @@ class PiJobManager:
                             tracked_job.active_replays = max(0, tracked_job.active_replays - 1)
                     self._active_replay_threads.discard(thread_done)
 
-        task: asyncio.Task[tuple[str, bool, bool, bool, bool, tuple[int, int] | None]] = (
-            asyncio.create_task(asyncio.to_thread(_run_worker))
-        )
+        task = asyncio.create_task(asyncio.to_thread(_run_worker))
 
-        def _on_task_done(
-            t: asyncio.Task[tuple[str, bool, bool, bool, bool, tuple[int, int] | None]],
-        ) -> None:
+        def _on_task_done(t: asyncio.Task[AgentReplay]) -> None:
             if not t.cancelled():
                 t.exception()
             if not started[0]:
@@ -1028,7 +1018,7 @@ class PiJobManager:
         self._model_tasks.add(m_task)
         m_task.add_done_callback(self._model_tasks.discard)
         try:
-            m_rc, m_out, m_err = await m_task
+            m_rc, m_out, m_err = await wait_for_models("pi", m_task)
         except BaseException:
             if not m_task.done():
                 m_task.cancel()
@@ -1760,7 +1750,10 @@ class PiJobManager:
                     milestone = job.telemetry.apply_event(
                         ev, now=time.time(), started_at=job.started_at
                     )
-                    if ev_type == "agent_end" and extract_final_text(ev.get("messages")):
+                    if ev_type in ("agent_start", "turn_start"):
+                        oversized_msg_after_final_text = False
+                        oversized_agent_end_after_final_text = False
+                    elif ev_type == "agent_end" and extract_final_text(ev.get("messages")):
                         oversized_msg_after_final_text = False
                         oversized_agent_end_after_final_text = False
                     elif ev_type == "message_end":
@@ -1847,7 +1840,7 @@ class PiJobManager:
                     job.state = "stalled"
                     job.error = (
                         f"No activity for {idle_sec:.0f}s (idle_timeout_sec={job.idle_timeout_sec}). "
-                        f"Session preserved; call pi_resume(job_id='{job.job_id}', mode='restore') to continue."
+                        + restore_hint("pi", job.job_id, job.telemetry.session_id or job.session_id)
                     )
                     try:
                         job.persist(force=True)
@@ -1891,9 +1884,17 @@ class PiJobManager:
             unrecovered_oversized = False
             permanently_unrecoverable = False
             has_live_text = bool(job.telemetry.final_text)
+            # A settled live message is sufficient if only the aggregate history was lost.
+            settled_live = (
+                has_live_text
+                and not oversized_msg_after_final_text
+                and job.telemetry.is_settled
+                and not job.telemetry.aborted
+                and job.telemetry.stop_reason in ("stop", "length")
+            )
             if not job.spool_complete and (
-                oversized_msg_after_final_text
-                or (oversized_agent_end_after_final_text and not has_live_text)
+                not has_live_text or oversized_msg_after_final_text
+                or (oversized_agent_end_after_final_text and not settled_live)
             ):
                 unrecovered_oversized = True
                 permanently_unrecoverable = True
@@ -1905,14 +1906,7 @@ class PiJobManager:
                 )
                 if need_replay:
                     if job.events_ident is not None:
-                        (
-                            recovered,
-                            skipped_msg,
-                            skipped_agent_end,
-                            replay_read_err,
-                            replay_transient_err,
-                            _,
-                        ) = await self._recover_events_async(
+                        replay = await self._recover_events_async(
                             job.job_id,
                             job=job,
                             expected_ident=job.events_ident,
@@ -1920,47 +1914,26 @@ class PiJobManager:
                             allow_during_shutdown=True,
                         )
                     else:
-                        (
-                            recovered,
-                            skipped_msg,
-                            skipped_agent_end,
-                            replay_read_err,
-                            replay_transient_err,
-                        ) = (
-                            "",
-                            False,
-                            False,
-                            oversized_msg_after_final_text
-                            or (oversized_agent_end_after_final_text and not has_live_text),
-                            False,
-                        )
-                    if oversized_msg_after_final_text and (
-                        replay_read_err or skipped_msg or not recovered
+                        replay = AgentReplay(read_error=True)
+                    keep_live = (
+                        settled_live and replay.skipped_agent_end and not replay.skipped_msg
+                        and not replay.read_error and replay.text == job.telemetry.final_text
+                        and replay.stop_reason == job.telemetry.stop_reason
+                    )
+                    if not keep_live and replay.failed_to_recover(
+                        oversized_msg_after_final_text, oversized_agent_end_after_final_text, has_live_text
                     ):
                         unrecovered_oversized = True
-                        if replay_transient_err:
-                            job.replay_read_failed = True
-                        else:
-                            permanently_unrecoverable = True
+                        job.replay_read_failed = replay.transient
+                        permanently_unrecoverable = not replay.transient
                         job.telemetry.final_text = ""
-                    elif oversized_agent_end_after_final_text and not has_live_text and (
-                        replay_read_err or skipped_agent_end or not recovered
-                    ):
-                        unrecovered_oversized = True
-                        if replay_transient_err:
-                            job.replay_read_failed = True
-                        else:
-                            permanently_unrecoverable = True
-                        job.telemetry.final_text = ""
-                    elif replay_read_err and not has_live_text:
-                        unrecovered_oversized = True
-                        if replay_transient_err:
-                            job.replay_read_failed = True
-                        else:
-                            permanently_unrecoverable = True
-                        job.telemetry.final_text = ""
-                    elif recovered and not replay_read_err:
-                        job.telemetry.final_text = recovered
+                    elif not keep_live:
+                        job.telemetry.final_text = replay.text
+                        if replay.stop_reason:
+                            job.telemetry.stop_reason = replay.stop_reason
+                        if replay.terminal is not None and not job.telemetry.is_settled:
+                            job.telemetry.will_retry = not replay.terminal
+                            job.telemetry.phase = "finishing" if replay.terminal else "retrying"
 
             if permanently_unrecoverable:
                 job.answer_unrecoverable = True
@@ -2001,6 +1974,14 @@ class PiJobManager:
                     job.error = f"pi run ended with stop_reason='{reason}'" + (
                         f": {detail}" if detail else ""
                     )
+                elif exit_code == 0 and (
+                    not job.telemetry.final_text.strip()
+                    or job.telemetry.will_retry
+                    or job.telemetry.stop_reason in ("toolUse", "tool_use")
+                    or not (job.telemetry.is_settled or job.telemetry.phase == "finishing")
+                ):
+                    job.state = "failed"
+                    job.error = "Pi exited without a complete assistant response."
                 elif exit_code == 0:
                     job.state = "done"
                 else:
@@ -2187,7 +2168,8 @@ class PiJobManager:
                         meta["state"] = "failed"
                         meta["error"] = (
                             meta.get("error")
-                            or "Process is no longer alive (server may have restarted). Use pi_resume(mode='restore')."
+                            or "Process is no longer alive (server may have restarted). "
+                            + restore_hint("pi", job_id, meta.get("session_id") or meta.get("telemetry", {}).get("session_id"))
                         )
                     meta["terminated"] = True
                     meta["idle_sec"] = 0.0
@@ -2208,6 +2190,7 @@ class PiJobManager:
             "job_id": meta["job_id"],
             "session_id": meta.get("session_id"),
             "state": meta["state"],
+            "terminated": meta.get("terminated"),
             "exit_code": meta.get("exit_code"),
             "model": tel.get("model") or meta.get("requested_model"),
             "provider": tel.get("provider"),
@@ -2267,22 +2250,21 @@ class PiJobManager:
                 and not job.answer_unrecoverable
                 and job.events_ident is not None
             ):
-                rec, sk_msg, sk_ae, r_err, r_transient, r_ident = await self._recover_events_async(
+                replay = await self._recover_events_async(
                     job.job_id,
                     job=job,
                     expected_ident=job.events_ident,
                     min_size=job.events_size,
                 )
                 if (
-                    not r_transient
-                    and not r_err
-                    and not sk_msg
-                    and not sk_ae
-                    and r_ident is not None
-                    and rec
+                    not replay.read_error
+                    and not replay.skipped_msg
+                    and not replay.skipped_agent_end
+                    and replay.ident is not None
+                    and replay.text
                 ):
-                    final_text = sanitize_utf8_text(rec)
-                    source = verify_path_matches_ident(r_ident, job.events_path)
+                    final_text = sanitize_utf8_text(replay.text)
+                    source = verify_path_matches_ident(replay.ident, job.events_path)
             return self._format_terminal_result(meta, final_text, source)
 
         meta = self._load_job_meta(job_id)
@@ -2314,15 +2296,13 @@ class PiJobManager:
         if not final_text and not meta.get("answer_unrecoverable"):
             expected_ev_ident = parse_events_ident(meta.get("events_ident"))
             expected_ev_size = _parse_events_size(meta.get("events_size"))
-            recovered, skipped_msg, skipped_agent_end, replay_read_err, replay_transient_err, read_ident = (
-                await self._recover_events_async(
-                    job_id, expected_ident=expected_ev_ident, min_size=expected_ev_size
-                )
+            replay = await self._recover_events_async(
+                job_id, expected_ident=expected_ev_ident, min_size=expected_ev_size
             )
-            reject_skipped_ae = skipped_agent_end and (
-                not recovered or bool(meta.get("replay_read_failed"))
+            reject_skipped_ae = replay.skipped_agent_end and (
+                not replay.text or bool(meta.get("replay_read_failed"))
             )
-            if replay_transient_err or replay_read_err or skipped_msg or reject_skipped_ae:
+            if replay.read_error or replay.skipped_msg or reject_skipped_ae:
                 meta = dict(meta)
                 if meta.get("state") == "done":
                     meta["state"] = "failed"
@@ -2333,9 +2313,9 @@ class PiJobManager:
                 )
                 final_text = ""
                 source_path = None
-            elif recovered:
-                final_text = sanitize_utf8_text(recovered)
-                source_path = verify_path_matches_ident(read_ident, job_dir / "events.jsonl")
+            elif replay.text:
+                final_text = sanitize_utf8_text(replay.text)
+                source_path = verify_path_matches_ident(replay.ident, job_dir / "events.jsonl")
         return self._format_terminal_result(meta, final_text, source_path)
 
     def status(self, job_id: str | None = None) -> dict[str, Any]:
@@ -2349,6 +2329,7 @@ class PiJobManager:
                 "job_id": meta["job_id"],
                 "session_id": meta.get("session_id"),
                 "state": meta["state"],
+                "terminated": meta.get("terminated"),
                 "cwd": meta.get("cwd"),
                 "model": tel.get("model") or meta.get("requested_model"),
                 "provider": tel.get("provider"),
@@ -2489,7 +2470,7 @@ class PiJobManager:
             meta["terminated"] = True
             meta["finished_at"] = time.time()
             meta["idle_sec"] = 0.0
-            meta["error"] = "Orphaned job cancelled by caller. Session preserved for pi_resume."
+            meta["error"] = "Orphaned job cancelled by caller."
         try:
             with open_job_dir_fd(self._root_ref(), job_id, "pi") as dir_fd:
                 if dir_fd is None:
@@ -2629,7 +2610,7 @@ class PiJobManager:
 
         if job.state == "running" and job.exit_code is None:
             job.state = "cancelled"
-            job.error = "Cancelled by caller. Session preserved for pi_resume."
+            job.error = "Cancelled by caller."
             try:
                 job.persist(force=True)
             except OSError:
@@ -2672,7 +2653,7 @@ class PiJobManager:
             for job in active:
                 if job.state == "running" and not job.terminated and job.exit_code is None:
                     job.state = "cancelled"
-                    job.error = "MCP server shut down while job was running. Session preserved for pi_resume."
+                    job.error = "MCP server shut down while job was running."
                     try:
                         job.persist(force=True)
                     except OSError:

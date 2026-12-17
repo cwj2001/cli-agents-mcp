@@ -197,6 +197,42 @@ def test_codex_list_models_from_toml_and_catalog(tmp_path: Path) -> None:
     assert res["models"][0]["efforts"] == ["low", "xhigh"]
 
 
+@pytest.mark.parametrize("skip_check", [True, False])
+async def test_codex_resume_preserves_launch_options_across_restart(tmp_path: Path, skip_check: bool) -> None:
+    fake = _make_fake_codex(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    state = tmp_path / "state"
+    mgr = CodexJobManager(state_dir=state, codex_bin=str(fake))
+    try:
+        started = await mgr.start(
+            cwd=str(repo), prompt="start", add_dirs=["../extra"], skip_git_repo_check=skip_check,
+            worktree=True, idle_timeout_sec=45,
+        )
+        jid = started["job_id"]
+        first = await mgr.wait(jid)
+        assert "--worktree" in first["final_text"]
+        assert f"--add-dir {extra}" in first["final_text"]
+        await mgr.wait(jid, idle_timeout_sec=0)
+        assert mgr.status(jid)["idle_timeout_sec"] == 45
+    finally:
+        await mgr.shutdown()
+
+    restarted = CodexJobManager(state_dir=state, codex_bin=str(fake))
+    try:
+        resumed = await restarted.resume(job_id=jid, prompt="follow-up")
+        result = await restarted.wait(resumed["job_id"])
+        assert result["state"] == "done"
+        assert f"--add-dir {extra} resume" in result["final_text"]
+        assert ("--skip-git-repo-check" in result["final_text"]) is skip_check
+        assert "--worktree" not in result["final_text"]
+        assert restarted.status(resumed["job_id"])["idle_timeout_sec"] == 45
+    finally:
+        await restarted.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_codex_start_review_resume_profile_schema_and_security(tmp_path: Path) -> None:
     fake = _make_fake_codex(tmp_path)

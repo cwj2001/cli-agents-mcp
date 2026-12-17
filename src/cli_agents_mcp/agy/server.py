@@ -76,7 +76,7 @@ async def agy_start(
 
     Pass prompt verbatim (no boilerplate). Set read_only=True for analysis/review (session-only
     --settings denies write_file/command/mcp/execute_url/download_url, forces default/request-review
-    mode & --sandbox; user hooks cannot be disabled via CLI flags in agy 1.5.29).
+    mode & --sandbox; these settings do not disable user hooks).
     idle_timeout_sec kills only on prolonged silence (0 disables); there is no hard wall-clock timeout.
     """
     return await _get_manager(ctx).start(

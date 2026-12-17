@@ -399,7 +399,8 @@ async def test_start_resume_add_dirs_symlinks_readonly_meta_and_orphans(tmp_path
         thinking="xhigh",
         read_only=True,
         profile="workprof",
-        add_dirs=[str(extra_dir)],
+        add_dirs=[extra_dir.name],
+        idle_timeout_sec=45,
     )
     job_id = started["job_id"]
     job_dir = existing_root / job_id
@@ -411,8 +412,12 @@ async def test_start_resume_add_dirs_symlinks_readonly_meta_and_orphans(tmp_path
     assert f"--add-dir {extra_dir}" in res["final_text"]
     assert "--profile workprof" in res["final_text"]
 
+    await mgr.wait(job_id, idle_timeout_sec=0)
+    assert mgr.status(job_id)["idle_timeout_sec"] == 45
+
     # mode="restore" uses non-interactive --resume with default prompt, preserving profile & add_dirs
     restored = await mgr.resume(job_id=job_id, mode="restore")
+    assert restored["idle_timeout_sec"] == 45
     restored_res = await mgr.wait(restored["job_id"])
     assert restored_res["state"] == "done"
     assert "--restore" not in restored_res["final_text"]
@@ -1153,8 +1158,9 @@ async def test_round5_fd_cancel_pidfd_sanitized_helper_pinned_session_replay_and
 
     monkeypatch.setattr(omp_manager_mod, "drain_readers_after_exit", fake_drain_surviving)
     dstate_job = await mgr.start(prompt="surviving child sim", cwd=str(tmp_path))
-    await mgr.wait(dstate_job["job_id"])
-    assert mgr._jobs[dstate_job["job_id"]].terminated is False
+    dstate_result = await mgr.wait(dstate_job["job_id"])
+    assert dstate_result["terminated"] is False
+    assert mgr.status(dstate_job["job_id"])["terminated"] is False
     assert json.loads((state / dstate_job["job_id"] / "meta.json").read_text())["terminated"] is False
     monkeypatch.setattr(omp_manager_mod, "drain_readers_after_exit", real_drain)
     for i in range(3):
@@ -1353,7 +1359,7 @@ async def test_round5_consolidation_lifecycle_replay_watchdog_and_pinning(
     res_cancelled = omp_manager_mod._recover_text_from_omp_events_worker(
         mgr._root_ref(), j_surr["job_id"], [True]
     )
-    assert res_cancelled == ("", False, False, False, False, None)
+    assert not res_cancelled.text and res_cancelled.ident is None
     assert opened_in_worker is False
     monkeypatch.undo()
 
@@ -2322,9 +2328,9 @@ async def test_round9_omp_direct_child_events_ident_eio_nonzero_and_fd_isolation
         def __exit__(self, *args):
             return False
 
-    eio_text, _, _, eio_err = omp_manager_mod._recover_text_from_omp_events_open_file(_EioFile())  # type: ignore[arg-type]
-    assert eio_text == ""
-    assert eio_err is True
+    eio = omp_manager_mod._recover_text_from_omp_events_open_file(_EioFile())  # type: ignore[arg-type]
+    assert eio.text == ""
+    assert eio.read_error is True
 
     # 5. [R9 #6] Unrelated replay on Job A does NOT hold completed Job B's job_dir_fd open
     j_a = await mgr.start(prompt="job a", cwd=str(tmp_path))
@@ -2603,7 +2609,7 @@ async def test_round11_omp_ancestor_guard_transient_eio_and_disk_cancel_terminat
     def transient_eio_of(fobj):
         with fobj:
             pass
-        return "", False, False, True
+        return omp_manager_mod.AgentReplay(read_error=True, transient=True)
 
     monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", transient_eio_of)
     j_eio = await mgr.start(prompt="MODE=OVERSIZED_FINAL_RECOVERABLE", cwd=str(tmp_path))
@@ -2697,7 +2703,7 @@ async def test_round12_omp_pid1_ancestor_terminated_reconcile_same_server_eio_re
     def eio_after_skip_of(fobj):
         with fobj:
             pass
-        return "", True, False, True  # Both skipped_msg=True AND read_error=True!
+        return omp_manager_mod.AgentReplay(skipped_msg=True, read_error=True, transient=True)
 
     monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", eio_after_skip_of)
     j_eio = await mgr.start(prompt="MODE=OVERSIZED_FINAL_RECOVERABLE", cwd=str(tmp_path))
@@ -2791,7 +2797,7 @@ async def test_round13_omp_readonly_replay_recovery_eviction_replace_truncate_an
     def transient_eio_of(fobj):
         with fobj:
             pass
-        return "", False, False, True
+        return omp_manager_mod.AgentReplay(read_error=True, transient=True)
 
     # 1. Evicted & restarted disk wait() agrees with cached wait() & status() (immutable state="failed"),
     #    recovers final_text read-only with zero retained FDs and zero disk writes!
@@ -2890,7 +2896,7 @@ async def test_round13_omp_readonly_replay_recovery_eviction_replace_truncate_an
     def skipped_ae_after_early_of(fobj):
         with fobj:
             pass
-        return "EARLY_PROGRESS", False, True, False
+        return omp_manager_mod.AgentReplay(text="EARLY_PROGRESS", skipped_agent_end=True)
 
     monkeypatch.setattr(omp_manager_mod, "_recover_text_from_omp_events_open_file", skipped_ae_after_early_of)
     for label_res in (await mgr.wait(j_trunc["job_id"]), await fresh.wait(j_trunc["job_id"])):
