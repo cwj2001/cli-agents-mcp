@@ -13,6 +13,7 @@ from cli_agents_mcp.claude.manager import ClaudeJobManager
 from cli_agents_mcp.codex.manager import CodexJobManager
 from cli_agents_mcp.omp import manager as omp_manager
 from cli_agents_mcp.omp.manager import OmpJobManager
+from cli_agents_mcp.opencode import manager as opencode_manager
 from cli_agents_mcp.opencode.manager import OpencodeJobManager
 from cli_agents_mcp.pi import manager as pi_manager
 from cli_agents_mcp.pi.manager import PiJobManager
@@ -153,6 +154,76 @@ async def test_pi_replayed_error_remains_a_failure_after_settled(tmp_path, monke
         {"type": "agent_settled", "aborted": False},
     ])
     assert result["state"] == "failed" and result["stop_reason"] == "error"
+
+
+@pytest.mark.parametrize("cli", ["pi", "omp"])
+@pytest.mark.parametrize("large", [False, True])
+async def test_empty_last_message_cannot_complete_with_previous_text(tmp_path, monkeypatch, cli, large):
+    monkeypatch.setattr(pi_manager if cli == "pi" else omp_manager, "DEFAULT_STREAM_LIMIT", 2048)
+    history = [
+        {"role": "user", "content": "x" * (4096 if large else 1)},
+        dict(ASSISTANT, stopReason="toolUse"),
+        {"role": "assistant", "stopReason": "stop", "content": []},
+    ]
+    result = await run_events(tmp_path, cli, [{"type": "agent_end", "messages": history}])
+    assert result["state"] == "failed" and not result["final_text"]
+
+
+async def test_pi_settled_live_answer_survives_oversized_history(tmp_path, monkeypatch):
+    monkeypatch.setattr(pi_manager, "DEFAULT_STREAM_LIMIT", 2048)
+    monkeypatch.setattr(pi_manager, "MAX_REPLAY_MATCH_LINE_BYTES", 4096)
+    answer = dict(ASSISTANT, stopReason="stop")
+    history = [{"role": "toolResult", "content": "x" * 8192}, answer]
+    result = await run_events(tmp_path, "pi", [
+        {"type": "message_end", "message": answer},
+        {"type": "agent_end", "messages": history},
+        {"type": "agent_settled", "aborted": False},
+    ])
+    assert result["state"] == "done"
+    assert result["final_text"] == "Checking the files"
+
+
+@pytest.mark.parametrize("cli", ["opencode", "pi", "omp"])
+async def test_partial_event_log_cannot_restore_earlier_progress(tmp_path, monkeypatch, cli):
+    adapter = {"opencode": opencode_manager, "pi": pi_manager, "omp": omp_manager}[cli]
+    open_artifact = adapter.open_artifact_append
+    monkeypatch.setattr(adapter, "DEFAULT_STREAM_LIMIT", 2048)
+
+    class PartialSpool:
+        def __init__(self, f):
+            self.file = f
+
+        def write(self, chunk):
+            # Persist just the first event, even if the process wrote the entire stream at once.
+            if not self.file.tell():
+                self.file.write(chunk.partition(b"\n")[0] + b"\n")
+                self.file.flush()
+            raise OSError("disk full")
+
+        def __getattr__(self, name):
+            return getattr(self.file, name)
+
+    def open_spool(dir_fd, filename):
+        f = open_artifact(dir_fd, filename)
+        return PartialSpool(f) if filename == "events.jsonl" else f
+
+    monkeypatch.setattr(adapter, "open_artifact_append", open_spool)
+    if cli == "opencode":
+        events = [
+            OPENCODE_TEXT,
+            {"type": "step_finish", "part": {"reason": "tool-calls"}},
+            {"type": "step_start", "part": {"messageID": "second"}},
+            {"type": "step_finish", "part": {"reason": "stop"}},
+        ]
+    else:
+        events = [
+            {"type": "message_end", "message": dict(ASSISTANT, stopReason="toolUse")},
+            {"type": "agent_end", "messages": [{"role": "user", "content": "x" * 4096}]},
+        ]
+        if cli == "pi":
+            events.append({"type": "agent_settled", "aborted": False})
+    result = await run_events(tmp_path, cli, events)
+    assert result["state"] == "failed" and not result["final_text"]
 
 
 @pytest.mark.parametrize("cli", ["claude", "omp", "pi"])

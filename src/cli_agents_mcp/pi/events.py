@@ -66,15 +66,9 @@ def extract_text_from_content(content: Any) -> str:
 
 
 def extract_final_text(messages: Any) -> str:
-    """Extract the last assistant text response from an agent_end messages list."""
-    if not isinstance(messages, list):
-        return ""
-    for msg in reversed(messages):
-        if isinstance(msg, dict) and msg.get("role") == "assistant":
-            txt = extract_text_from_content(msg.get("content"))
-            if txt:
-                return txt
-    return ""
+    """Only the last assistant message can supply the final response."""
+    message = _extract_last_assistant_message(messages)
+    return extract_text_from_content(message.get("content")) if message is not None else ""
 
 
 def _extract_last_assistant_message(messages: Any) -> dict[str, Any] | None:
@@ -293,10 +287,8 @@ class PiTelemetry:
                     elif self.stop_reason in ("stop", "toolUse", "length"):
                         self.error_message = None
                 self._accumulate_usage(message.get("usage"))
-                txt = extract_text_from_content(message.get("content"))
-                if txt:
-                    self.final_text = txt
-                    self.last_text_preview = truncate_text(txt, TEXT_PREVIEW_LIMIT)
+                self.final_text = extract_text_from_content(message.get("content"))
+                self.last_text_preview = truncate_text(self.final_text, TEXT_PREVIEW_LIMIT)
             return None
 
         if ev_type == "turn_end":
@@ -318,10 +310,8 @@ class PiTelemetry:
                             self.error_message = sanitize_utf8_text(err_msg.strip())
                     elif self.stop_reason in ("stop", "toolUse", "length"):
                         self.error_message = None
-            txt = extract_final_text(ev.get("messages"))
-            if txt:
-                self.final_text = txt
-                self.last_text_preview = truncate_text(txt, TEXT_PREVIEW_LIMIT)
+                self.final_text = extract_text_from_content(last_asst.get("content"))
+                self.last_text_preview = truncate_text(self.final_text, TEXT_PREVIEW_LIMIT)
             label = "agent_end (will_retry)" if self.will_retry else "agent_end"
             self._record_event(elapsed, label)
             return label

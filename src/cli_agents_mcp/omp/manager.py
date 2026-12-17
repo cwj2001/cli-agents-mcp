@@ -171,7 +171,7 @@ def _recover_text_from_omp_events_open_file(fobj: IO[bytes]) -> AgentReplay:
             if isinstance(messages, list):
                 for msg in reversed(messages):
                     if isinstance(msg, dict) and msg.get("role") == "assistant":
-                        replay.record(msg, extract_final_text(messages))
+                        replay.record(msg, extract_text_from_content(msg.get("content")))
                         break
         elif ev_type == "message_end":
             msg = ev.get("message")
@@ -1795,8 +1795,7 @@ class OmpJobManager:
             permanently_unrecoverable = False
             has_live_text = bool(job.telemetry.final_text)
             if not job.spool_complete and (
-                oversized_msg_after_final_text
-                or (oversized_agent_end_after_final_text and not has_live_text)
+                not has_live_text or oversized_msg_after_final_text or oversized_agent_end_after_final_text
             ):
                 unrecovered_oversized = True
                 permanently_unrecoverable = True

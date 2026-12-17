@@ -1638,7 +1638,7 @@ class CodexJobManager:
             unrecovered_oversized = False
             permanently_unrecoverable = False
             streamed = job.telemetry.final_text
-            if oversized_after_final_text and not job.spool_complete:
+            if not job.spool_complete and (oversized_after_final_text or not streamed):
                 unrecovered_oversized = True
                 permanently_unrecoverable = True
                 job.telemetry.final_text = ""

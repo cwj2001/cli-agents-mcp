@@ -1639,9 +1639,8 @@ class AgentReplay:
         reason = message.get("stopReason")
         if isinstance(reason, str) and reason:
             self.stop_reason = sanitize_utf8_text(reason)
-        if text:
-            self.text = text
-            self.skipped_msg = self.skipped_agent_end = False
+        self.text = text
+        self.skipped_msg = self.skipped_agent_end = False
 
     def failed_to_recover(self, oversized_msg: bool, oversized_end: bool, live_text: bool) -> bool:
         if self.read_error:
@@ -1649,7 +1648,7 @@ class AgentReplay:
         if oversized_msg and (self.skipped_msg or not self.text):
             return True
         if oversized_end:
-            return self.terminal is None or (not live_text and (self.skipped_agent_end or not self.text))
+            return self.terminal is None or not self.text or (self.skipped_agent_end and not live_text)
         return False
 
 

@@ -219,7 +219,7 @@ def _recover_text_from_pi_events_open_file(fobj: IO[bytes]) -> AgentReplay:
             if isinstance(messages, list):
                 for msg in reversed(messages):
                     if isinstance(msg, dict) and msg.get("role") == "assistant":
-                        replay.record(msg, extract_final_text(messages))
+                        replay.record(msg, extract_text_from_content(msg.get("content")))
                         break
         elif ev_type == "message_end":
             msg = ev.get("message")
@@ -1885,8 +1885,7 @@ class PiJobManager:
             permanently_unrecoverable = False
             has_live_text = bool(job.telemetry.final_text)
             if not job.spool_complete and (
-                oversized_msg_after_final_text
-                or (oversized_agent_end_after_final_text and not has_live_text)
+                not has_live_text or oversized_msg_after_final_text or oversized_agent_end_after_final_text
             ):
                 unrecovered_oversized = True
                 permanently_unrecoverable = True
@@ -1907,16 +1906,27 @@ class PiJobManager:
                         )
                     else:
                         replay = AgentReplay(read_error=True)
-                    if replay.failed_to_recover(
+                    # A settled live message can be complete even when the aggregate
+                    # agent_end history alone exceeds the replay cap.
+                    settled_live = (
+                        replay.skipped_agent_end
+                        and has_live_text
+                        and not oversized_msg_after_final_text
+                        and not replay.skipped_msg
+                        and not replay.read_error
+                        and job.telemetry.is_settled
+                        and not job.telemetry.aborted
+                        and job.telemetry.stop_reason in ("stop", "length")
+                    )
+                    if not settled_live and replay.failed_to_recover(
                         oversized_msg_after_final_text, oversized_agent_end_after_final_text, has_live_text
                     ):
                         unrecovered_oversized = True
                         job.replay_read_failed = replay.transient
                         permanently_unrecoverable = not replay.transient
                         job.telemetry.final_text = ""
-                    else:
-                        if replay.text:
-                            job.telemetry.final_text = replay.text
+                    elif not settled_live:
+                        job.telemetry.final_text = replay.text
                         if replay.stop_reason:
                             job.telemetry.stop_reason = replay.stop_reason
                         if replay.terminal is not None and not job.telemetry.is_settled:
