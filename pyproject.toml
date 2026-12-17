@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cli-agents-mcp"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Lean async MCP servers for orchestrating terminal coding agents (omp, codex, pi, opencode, claude, agy) with live JSONL progress, idle-liveness detection, and session resume."
 readme = "README.md"
 license = "MIT"
@@ -13,6 +13,12 @@ requires-python = ">=3.11"
 dependencies = [
     "mcp>=2.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/cwj2001/cli-agents-mcp"
+Source = "https://github.com/cwj2001/cli-agents-mcp/tree/main/src/cli_agents_mcp"
+Issues = "https://github.com/cwj2001/cli-agents-mcp/issues"
+Changelog = "https://github.com/cwj2001/cli-agents-mcp/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 test = ["pytest", "pytest-asyncio"]
@@ -24,6 +30,9 @@ pi-mcp = "cli_agents_mcp.pi.server:main"
 opencode-mcp = "cli_agents_mcp.opencode.server:main"
 claude-mcp = "cli_agents_mcp.claude.server:main"
 agy-mcp = "cli_agents_mcp.agy.server:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "cli_agents_mcp.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
