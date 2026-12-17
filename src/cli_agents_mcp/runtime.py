@@ -37,6 +37,7 @@ STATE_ENV_VAR = "CLI_AGENTS_MCP_STATE_ID"
 CALL_CHAIN_ENV_VAR = "CLI_AGENTS_MCP_CALL_CHAIN"
 MAX_DEPTH_ENV_VAR = "CLI_AGENTS_MCP_MAX_DEPTH"
 DEFAULT_MAX_CALL_DEPTH = 2
+STRIPPED_CHILD_ENV_PREFIXES = ("HERDR_",)
 OVERSIZED_PREFIX_BYTES = 1024
 REPLAY_PREFILTER_BYTES = 64 * 1024
 REPLAY_HEADER_SCAN_BYTES = 1024
@@ -283,8 +284,12 @@ def build_child_env(
     extra_bin_dirs: tuple[str, ...] = (),
     extra_env: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    """Preserve environment while prepending only absolute binary directories to PATH."""
-    env = dict(os.environ)
+    """Preserve environment (excluding parent HERDR_* pane context) and prepend absolute bin dirs to PATH."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not any(k.upper().startswith(prefix) for prefix in STRIPPED_CHILD_ENV_PREFIXES)
+    }
     path_parts = env.get("PATH", "").split(os.pathsep) if env.get("PATH") else []
     prepend: list[str] = []
     for raw_dir in (*extra_bin_dirs, str(Path.home() / ".local" / "bin")):
