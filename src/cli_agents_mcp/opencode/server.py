@@ -74,8 +74,8 @@ async def opencode_start(
 ) -> dict[str, Any]:
     """Start a non-blocking `opencode run --standalone --format json` job and return job_id immediately.
 
-    Pass prompt verbatim (no boilerplate). Use model like 'provider/model' (plus optional variant,
-    or 'provider/model#variant'). Set read_only=True to use OpenCode's built-in read-only 'plan' agent.
+    Pass prompt verbatim (no boilerplate). A variant requires an explicit 'provider/model'.
+    Use variant or 'provider/model#variant', not both. Set read_only=True to force the 'plan' agent.
     idle_timeout_sec kills only on prolonged silence (0 disables); there is no hard wall-clock timeout.
     """
     return await _get_manager(ctx).start(

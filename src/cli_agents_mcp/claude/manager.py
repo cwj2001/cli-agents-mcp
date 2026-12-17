@@ -55,7 +55,9 @@ from ..runtime import (
     open_state_root_fd,
     parse_events_ident,
     read_artifact_text,
+    resolve_add_dirs,
     resolve_binary,
+    restore_hint,
     sanitize_utf8_text,
     stat_regular_ident_at,
     state_id_from_fd,
@@ -859,17 +861,7 @@ class ClaudeJobManager:
         if idle_timeout_sec < 0:
             raise ValueError("idle_timeout_sec must be >= 0 (0 disables idle kill).")
 
-        norm_add_dirs: list[str] | None = None
-        if add_dirs:
-            norm_add_dirs = []
-            for raw_dir in add_dirs:
-                if not isinstance(raw_dir, str) or not raw_dir.strip():
-                    raise ValueError("add_dirs entries must be non-empty directory paths.")
-                raw_p = Path(raw_dir.strip()).expanduser()
-                resolved = raw_p.resolve() if raw_p.is_absolute() else (cwd_path / raw_p).resolve()
-                if not resolved.is_dir():
-                    raise ValueError(f"add_dir does not exist or is not a directory: {raw_dir}")
-                norm_add_dirs.append(str(resolved))
+        norm_add_dirs = resolve_add_dirs(cwd_path, add_dirs)
 
         norm_worktree: bool | str = False
         if isinstance(worktree, bool):
@@ -1650,7 +1642,7 @@ class ClaudeJobManager:
                     job.state = "stalled"
                     job.error = (
                         f"No activity for {idle_sec:.0f}s (idle_timeout_sec={job.idle_timeout_sec}). "
-                        f"Session preserved; call claude_resume(job_id='{job.job_id}', mode='restore') to continue."
+                        + restore_hint("claude", job.job_id, job.telemetry.session_id or job.session_id)
                     )
                     try:
                         job.persist(force=True)
@@ -1804,6 +1796,9 @@ class ClaudeJobManager:
                     )
                     tag = subtype or "is_error"
                     job.error = f"claude run failed ({tag})" + (f": {detail}" if detail else "")
+                elif exit_code == 0 and not job.telemetry.final_text.strip():
+                    job.state = "failed"
+                    job.error = "Claude exited without an assistant response."
                 elif exit_code == 0:
                     job.state = "done"
                 else:
@@ -2011,6 +2006,7 @@ class ClaudeJobManager:
             "job_id": meta["job_id"],
             "session_id": meta.get("session_id"),
             "state": meta["state"],
+            "terminated": meta.get("terminated"),
             "exit_code": meta.get("exit_code"),
             "model": tel.get("model") or meta.get("requested_model"),
             "effort": meta.get("requested_effort"),
@@ -2152,6 +2148,7 @@ class ClaudeJobManager:
                 "job_id": meta["job_id"],
                 "session_id": meta.get("session_id"),
                 "state": meta["state"],
+                "terminated": meta.get("terminated"),
                 "cwd": meta.get("cwd"),
                 "model": tel.get("model") or meta.get("requested_model"),
                 "effort": meta.get("requested_effort"),
@@ -2292,7 +2289,7 @@ class ClaudeJobManager:
             meta["terminated"] = True
             meta["finished_at"] = time.time()
             meta["idle_sec"] = 0.0
-            meta["error"] = "Orphaned job cancelled by caller. Session preserved for claude_resume."
+            meta["error"] = "Orphaned job cancelled by caller."
         try:
             with open_job_dir_fd(self._root_ref(), job_id, "claude") as dir_fd:
                 if dir_fd is None:
@@ -2432,7 +2429,7 @@ class ClaudeJobManager:
 
         if job.state == "running" and job.exit_code is None:
             job.state = "cancelled"
-            job.error = "Cancelled by caller. Session preserved for claude_resume."
+            job.error = "Cancelled by caller."
             try:
                 job.persist(force=True)
             except OSError:
@@ -2469,7 +2466,7 @@ class ClaudeJobManager:
             for job in active:
                 if job.state == "running" and not job.terminated and job.exit_code is None:
                     job.state = "cancelled"
-                    job.error = "MCP server shut down while job was running. Session preserved for claude_resume."
+                    job.error = "MCP server shut down while job was running."
                     try:
                         job.persist(force=True)
                     except OSError:

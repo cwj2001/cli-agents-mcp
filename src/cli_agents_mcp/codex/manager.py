@@ -56,6 +56,7 @@ from ..runtime import (
     parse_events_ident,
     read_artifact_bytes,
     read_artifact_text,
+    resolve_add_dirs,
     resolve_binary,
     sanitize_utf8_text,
     stat_regular_ident_at,
@@ -376,6 +377,8 @@ class CodexJob:
     sandbox: str
     profile: str | None
     idle_timeout_sec: int
+    add_dirs: list[str] | None = None
+    skip_git_repo_check: bool = True
     parent_job_id: str | None = None
     owner_pid: int = field(default_factory=os.getpid)
     owner_start_time: int | None = field(default_factory=lambda: get_proc_start_time(os.getpid()))
@@ -453,6 +456,8 @@ class CodexJob:
             "requested_effort": self.requested_effort,
             "sandbox": self.sandbox,
             "profile": self.profile,
+            "add_dirs": self.add_dirs,
+            "skip_git_repo_check": self.skip_git_repo_check,
             "idle_timeout_sec": self.idle_timeout_sec,
             "started_at": self.started_at,
             "last_activity_at": self.last_activity_at,
@@ -907,6 +912,7 @@ class CodexJobManager:
             idle_timeout_sec=idle_timeout_sec,
             output_schema=output_schema,
         )
+        resolved_dirs = resolve_add_dirs(cwd_path, add_dirs)
 
         codex_bin = self._codex_bin()
         job_id = f"codex-{uuid.uuid4().hex[:16]}"
@@ -935,9 +941,8 @@ class CodexJobManager:
                 argv.extend(["-p", profile])
             if worktree:
                 argv.append("--worktree")
-            if add_dirs:
-                for d in add_dirs:
-                    argv.extend(["--add-dir", d])
+            for directory in resolved_dirs or ():
+                argv.extend(["--add-dir", directory])
             if resolved_schema is not None:
                 argv.extend(["--output-schema", str(resolved_schema)])
             argv.append("-")
@@ -959,6 +964,8 @@ class CodexJobManager:
             cwd=str(cwd_path),
             kind="exec",
             model=model,
+            add_dirs=resolved_dirs,
+            skip_git_repo_check=skip_git_repo_check,
             effort=reasoning_effort,
             sandbox=sandbox,
             profile=profile,
@@ -1047,6 +1054,7 @@ class CodexJobManager:
             cwd=str(cwd_path),
             kind="review",
             model=model,
+            skip_git_repo_check=False,
             effort=reasoning_effort,
             sandbox="read-only",
             profile=profile,
@@ -1105,6 +1113,8 @@ class CodexJobManager:
             sandbox=eff_sandbox,
             idle_timeout_sec=eff_idle,
         )
+        eff_add_dirs = resolve_add_dirs(cwd_path, prior.get("add_dirs"))
+        eff_skip_check = prior.get("skip_git_repo_check", True)
 
         # Acquire cross-process flock BEFORE any await so neither same-server nor multi-server calls can race.
         if not self._reservations.try_acquire(tid_str):
@@ -1127,11 +1137,14 @@ class CodexJobManager:
             argv = [codex_bin, "exec"]
             if eff_profile:
                 argv.extend(["-p", eff_profile])
+            # --add-dir belongs to exec, not the resume subcommand.
+            for directory in eff_add_dirs or ():
+                argv.extend(["--add-dir", directory])
+            argv.extend(["resume", "--json"])
+            if eff_skip_check:
+                argv.append("--skip-git-repo-check")
             argv.extend(
                 [
-                    "resume",
-                    "--json",
-                    "--skip-git-repo-check",
                     "-c",
                     'approval_policy="never"',
                     "-c",
@@ -1162,6 +1175,8 @@ class CodexJobManager:
             cwd=str(cwd_path),
             kind="resume",
             model=eff_model,
+            add_dirs=eff_add_dirs,
+            skip_git_repo_check=eff_skip_check,
             effort=eff_effort,
             sandbox=eff_sandbox,
             profile=eff_profile,
@@ -1187,6 +1202,8 @@ class CodexJobManager:
         sandbox: str,
         profile: str | None,
         idle_timeout_sec: int,
+        add_dirs: list[str] | None = None,
+        skip_git_repo_check: bool = True,
         parent_job_id: str | None = None,
         thread_id: str | None = None,
         call_chain_env: dict[str, str] | None = None,
@@ -1227,6 +1244,8 @@ class CodexJobManager:
                 requested_effort=effort,
                 sandbox=sandbox,
                 profile=profile,
+                add_dirs=add_dirs,
+                skip_git_repo_check=skip_git_repo_check,
                 idle_timeout_sec=idle_timeout_sec,
                 pid=proc.pid,
                 proc_start_time=proc_start_time,
@@ -1698,7 +1717,11 @@ class CodexJobManager:
                         f"or spool was incomplete/unreadable; inspect raw log at {job.events_path}."
                     )
                 elif exit_code == 0 and job.telemetry.phase != "failed":
-                    job.state = "done"
+                    if job.telemetry.turn_completed and job.telemetry.final_text:
+                        job.state = "done"
+                    else:
+                        job.state = "failed"
+                        job.error = job.telemetry.error_message or "Codex exited without a complete assistant response."
                 else:
                     job.state = "failed"
                     reason = job.telemetry.error_message or " | ".join(list(job.stderr_tail)[-3:])
@@ -1900,6 +1923,7 @@ class CodexJobManager:
             "thread_id": meta.get("thread_id") or tel.get("thread_id"),
             "kind": meta.get("kind"),
             "state": meta["state"],
+            "terminated": meta.get("terminated"),
             "exit_code": meta.get("exit_code"),
             "model": meta.get("requested_model"),
             "reasoning_effort": meta.get("requested_effort"),
@@ -1935,7 +1959,8 @@ class CodexJobManager:
             if idle_timeout_sec is not None:
                 if idle_timeout_sec < 0:
                     raise ValueError("idle_timeout_sec must be >= 0.")
-                job.idle_timeout_sec = idle_timeout_sec
+                if not job.done_event.is_set():
+                    job.idle_timeout_sec = idle_timeout_sec
             if progress_cb is not None and not job.done_event.is_set():
                 job.progress_callbacks.append(progress_cb)
             try:
@@ -2045,6 +2070,7 @@ class CodexJobManager:
                 "thread_id": meta.get("thread_id") or tel.get("thread_id"),
                 "kind": meta.get("kind"),
                 "state": meta["state"],
+                "terminated": meta.get("terminated"),
                 "cwd": meta.get("cwd"),
                 "model": meta.get("requested_model"),
                 "reasoning_effort": meta.get("requested_effort"),

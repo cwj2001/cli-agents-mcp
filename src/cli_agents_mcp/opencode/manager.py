@@ -66,6 +66,7 @@ from ..runtime import (
     verify_artifact_path_matches_fd,
     verify_path_matches_ident,
     wait_for_leader_exit,
+    wait_for_models,
 )
 from .events import OpencodeTelemetry
 
@@ -1189,7 +1190,7 @@ class OpencodeJobManager:
         self._model_tasks.add(task)
         task.add_done_callback(self._model_tasks.discard)
         try:
-            rc, out_b, err_b = await asyncio.wait_for(task, timeout=20.0)
+            rc, out_b, err_b = await wait_for_models("opencode", task)
         except BaseException:
             if not task.done():
                 task.cancel()
@@ -2117,7 +2118,11 @@ class OpencodeJobManager:
                         f"or spool was incomplete/unreadable; inspect raw log at {job.events_path}."
                     )
                 elif exit_code == 0 and job.telemetry.phase != "failed":
-                    job.state = "done"
+                    if job.telemetry.final_text.strip():
+                        job.state = "done"
+                    else:
+                        job.state = "failed"
+                        job.error = "OpenCode exited without an assistant response."
                 else:
                     job.state = "failed"
                     reason = job.telemetry.error_message or " | ".join(list(job.stderr_tail)[-3:])
@@ -2321,6 +2326,7 @@ class OpencodeJobManager:
             "session_id": meta.get("session_id") or tel.get("session_id"),
             "kind": meta.get("kind"),
             "state": meta["state"],
+            "terminated": meta.get("terminated"),
             "exit_code": meta.get("exit_code"),
             "model": meta.get("requested_model"),
             "variant": meta.get("requested_variant"),
@@ -2456,6 +2462,7 @@ class OpencodeJobManager:
                 "session_id": meta.get("session_id") or tel.get("session_id"),
                 "kind": meta.get("kind"),
                 "state": meta["state"],
+                "terminated": meta.get("terminated"),
                 "cwd": meta.get("cwd"),
                 "model": meta.get("requested_model"),
                 "variant": meta.get("requested_variant"),

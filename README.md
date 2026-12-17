@@ -1,7 +1,8 @@
-# <img src="docs/assets/cli-agents-mcp.svg" alt="cli-agents-mcp" width="100%">
+<p align="center"><img src="docs/assets/cli-agents-mcp.svg" alt="cli-agents-mcp: one terminal connected to six coding agents" width="100%"></p>
 
 <p align="center">
-  <strong>Delegate work to the coding CLIs you already use, from one MCP client.</strong>
+  <strong>Run coding agents in parallel from your MCP client.</strong><br>
+  Keep each CLI’s own models, tools and login.
 </p>
 
 <p align="center">
@@ -13,33 +14,37 @@
 
 ## How it works
 
-Give your client a task like this:
+> Ask Codex how this repository handles cancellation. At the same time, ask Pi which tests cover it. Compare the two answers and flag any gaps.
 
-> Ask Codex to review my uncommitted changes. In parallel, ask Pi to find the tests for session recovery. Compare the findings and tell me which cases are missing.
+Each agent runs through a separate local [MCP](https://modelcontextprotocol.io/) server. Starting a job returns an ID, so your client can start the second job before waiting for the first. Follow up with either agent in its own session.
 
-Your client starts both jobs and gets a `job_id` for each. It can keep working, collect results as they arrive, or ask either agent a follow-up in its original session.
+<details>
+<summary><strong>Run the two-agent example</strong></summary>
 
-Each CLI runs through its own local [MCP](https://modelcontextprotocol.io/) server. Register just the agents you need. They keep their existing logins, model settings and tools.
+From this checkout, with Codex and Pi already configured, run:
+
+```sh
+uv run --no-project --with . python examples/parallel.py
+```
+
+[The example](examples/parallel.py) starts both servers, sends two read-only requests and prints each answer as it arrives. It makes **real model calls** using your CLI accounts. It does not send one agent's answer to the other. For a credential-free check, use the [wheel smoke test](CONTRIBUTING.md#packaging-changes).
+
+</details>
 
 <details>
 <summary><strong>Why MCP rather than ACP?</strong></summary>
 
-These protocols answer different questions:
+[Agent Client Protocol (ACP)](https://agentclientprotocol.com/get-started/introduction) fits an editor hosting a conversation with an agent, including [streamed updates and permission requests](https://agentclientprotocol.com/protocol/v1/prompt-turn). Here the caller is an existing MCP client that wants to delegate part of a task through [tools](https://modelcontextprotocol.io/specification/latest/server/tools).
 
-| What are you building? | What fits? |
-| --- | --- |
-| An editor that hosts an interactive agent conversation | [Agent Client Protocol (ACP)](https://agentclientprotocol.com/get-started/introduction) gives the client a session, streamed updates and [permission requests](https://agentclientprotocol.com/protocol/v1/prompt-turn). |
-| An existing MCP client that delegates part of its work | [MCP tools](https://modelcontextprotocol.io/specification/latest/server/tools) let the client call `codex_review` or `pi_start` and use the results in its own conversation. |
+This project uses the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) over stdio. The adapters launch native commands, translate events and track jobs. For example, `codex_review` runs `codex exec review` and returns a job ID for `codex_wait`, not an ACP session ID.
 
-This project uses the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) over stdio. It implements **CLI adapters, not a new protocol**. The adapters launch native commands, translate their events and track jobs. For example, `codex_review` runs `codex exec review` and returns a `job_id` for `codex_wait`. That ID identifies a run, not an ACP session.
-
-Using ACP directly would require the caller to speak ACP and each target to offer an ACP endpoint or bridge. Here, the caller already speaks MCP and the target only needs its CLI. The two can also work together: an editor can [pass MCP servers to an ACP agent](https://agentclientprotocol.com/protocol/v1/session-setup#creating-a-session), which can then call these tools.
+Neither the caller nor the target CLI needs to implement ACP. The two protocols can also work together: an editor can [pass MCP servers to an ACP agent](https://agentclientprotocol.com/protocol/v1/session-setup#creating-a-session).
 
 </details>
 
 ## Quick start
 
-You'll need Python 3.11+ on a POSIX system, a client that supports MCP over stdio, and at least one coding CLI installed and signed in.
+Use **Linux**, Python 3.11+, a client that supports MCP over stdio and one configured coding CLI. Linux is the tested platform. Some process cleanup and recovery features rely on `/proc` and pidfds; other POSIX systems are unverified.
 
 ### Install
 
@@ -49,11 +54,13 @@ cd cli-agents-mcp
 uv tool install .
 ```
 
-Prefer pip? Run `python -m pip install .` in a virtual environment instead of the last command. Both methods install all six adapters, not the underlying CLIs.
+Or run `python -m pip install .` in a virtual environment instead of the last command. Both methods install the six adapters, not the coding CLIs.
 
 ### Connect a client
 
-To delegate to Codex, add this entry to a client that uses `mcpServers` JSON:
+Pick **one** route. The client is the app you are using; the server runs the CLI you want to delegate to.
+
+**To call Codex** from a client that uses `mcpServers` JSON:
 
 ```json
 {
@@ -63,93 +70,86 @@ To delegate to Codex, add this entry to a client that uses `mcpServers` JSON:
 }
 ```
 
-Reload your client and look for `codex_start` and `codex_wait`. To try the parallel example above, add `pi-mcp` as a second server.
+**If Codex is your client**, register a different agent instead. For example, to call Pi from Codex:
 
-**Using Codex as the client?** Register a different agent, such as `agy-mcp`. See [configuration examples for all six clients](docs/client-configuration.md) for the exact format.
+```toml
+[mcp_servers.pi]
+command = "pi-mcp"
+```
+
+Merge the entry into your [client's configuration](docs/client-configuration.md). If the client starts outside your virtual environment or has a different `PATH`, use the absolute path printed by `command -v codex-mcp` or `command -v pi-mcp` in the installation environment. Reload the client.
 
 ### Run a first task
 
-Call `codex_start` with these arguments. Replace `.` with the absolute path to this checkout if the server runs elsewhere.
+Run `pwd` in the checkout. Give your client that absolute path and ask:
+
+> Use the connected agent in read-only mode to list the server commands from `pyproject.toml`. Wait for the result and show me the commands.
+
+<details>
+<summary><strong>Calling tools directly?</strong></summary>
+
+Use `codex_start` with the arguments below, replacing `/path/to/checkout` with the path from `pwd`. For `pi_start`, replace `"sandbox": "read-only"` with `"read_only": true`.
 
 ```json
 {
-  "cwd": ".",
+  "cwd": "/path/to/checkout",
   "sandbox": "read-only",
-  "prompt": "Read pyproject.toml and list the installed server commands."
+  "prompt": "List pyproject.toml scripts."
 }
 ```
 
-Pass the returned `job_id` to `codex_wait`. When `state` is `done`, look for the six commands in `final_text`. If the job fails, check `error` and the [troubleshooting guide](docs/client-configuration.md#troubleshooting).
+Pass the returned `job_id` to `codex_wait` or `pi_wait` on the **same server**. A relative `cwd` resolves from the server's working directory, which may differ from the project open in your editor.
+
+</details>
+
+Expect `state: done` and six commands in `final_text`. If the server fails to start or the job fails, see [troubleshooting](docs/client-configuration.md#troubleshooting).
 
 ## Choosing an Agent CLI
 
-Choose the tools and permissions the task needs. Omit `model` to keep the CLI's default, or [select a model explicitly](docs/orchestrator-routing.md#model-selection-is-optional). See [CLI compatibility](docs/client-configuration.md#cli-compatibility) for the versions and options checked.
+| Agent and server | Useful for |
+| --- | --- |
+| **Codex**<br>`codex-mcp` | Git reviews and JSON output schemas |
+| **Claude Code**<br>`claude-mcp` | Tool limits, budgets and session forks |
+| **Pi**<br>`pi-mcp` | Focused reads without extensions or MCP |
+| **OMP**<br>`omp-mcp` | Presets and multi-step tasks |
+| **OpenCode**<br>`opencode-mcp` | File attachments and named agents |
+| **Antigravity**<br>`agy-mcp` | Multi-directory tasks and recovery |
 
-| Agent | Server command | A good fit for |
-| --- | --- | --- |
-| Codex | `codex-mcp` | Reviewing Git diffs or returning schema-validated JSON |
-| Claude Code | `claude-mcp` | Limiting tools and spending, or forking a conversation |
-| Pi | `pi-mcp` | Focused lookups with extensions and MCP tools disabled |
-| OMP | `omp-mcp` | Reusing presets across multi-step editing and verification tasks |
-| OpenCode | `opencode-mcp` | Attaching files or choosing a named agent for LSP-assisted edits |
-| Antigravity | `agy-mcp` | Working across directories or restoring an interrupted task |
+Omit `model` on start to use the CLI's default. See [model selection](docs/orchestrator-routing.md#model-selection-is-optional) and [CLI compatibility](docs/client-configuration.md#cli-compatibility).
 
 ## Working with jobs
 
-**Start** returns immediately. **Wait** reports progress without polling. **Resume** continues a recorded conversation and returns a new job ID. Keep using the same adapter for each step.
+Keep the server running until its jobs finish. Closing it can cancel active jobs. A client timeout is separate from the job's idle timeout; check the original job before retrying.
 
 <details>
 <summary><strong>Tool reference</strong></summary>
 
-Replace `<cli>` with the command name before `-mcp`, for example `pi_start`. Clients may add their own prefix.
+Replace `<cli>` with the name before `-mcp`. Your client may add a server prefix.
 
-| Tool | When to use it |
+| Tool | Purpose |
 | --- | --- |
 | `<cli>_models` | Inspect configured models, defaults or aliases. |
-| `<cli>_start` | Send a `prompt` and working directory (`cwd`). |
-| `<cli>_wait` | Collect the result for a `job_id`. |
+| `<cli>_start` | Send a `prompt` and `cwd`; get a `job_id`. |
+| `<cli>_wait` | Collect a result with progress notifications, without polling. |
 | `<cli>_status` | Inspect one job or omit the ID to list recent jobs. |
-| `<cli>_resume` | Ask a follow-up using the previous `job_id`. Wait on the new ID. |
-| `<cli>_cancel` | Stop a job without undoing its file changes. |
-| `codex_review` | Review uncommitted changes, a base branch or a commit. |
+| `<cli>_resume` | Continue a recorded session; wait on the new job ID. |
+| `<cli>_cancel` | Stop a job without undoing its edits. |
+| `codex_review` | Review changes using one target: `uncommitted`, `base`, `commit` or `prompt`. |
 
-</details>
-
-<details>
-<summary><strong>Timeouts, session recovery and nested jobs</strong></summary>
-
-`idle_timeout_sec` limits silence, not total runtime. The default is 600 seconds; `0` disables the idle timeout. Client tool-call timeouts are independent. Check the original job's status before retrying a timed-out call.
-
-See [waiting and resuming](docs/orchestrator-routing.md#waiting-and-resuming) for CLI-specific restore and fork options.
-
-Avoid registering an agent's own server inside that agent. The adapters block recursive calls and limit nested delegation to two levels by default (`CLI_AGENTS_MCP_MAX_DEPTH`). On Linux, they also use `/proc` to identify processes and recover the call chain.
+See [job outcomes and recovery](docs/orchestrator-routing.md#waiting-and-resuming) for termination, truncated output and follow-up calls. Nested delegation defaults to two levels (`CLI_AGENTS_MCP_MAX_DEPTH`). Avoid registering an agent's own adapter inside that agent.
 
 </details>
 
 > [!IMPORTANT]
-> Run jobs in trusted checkouts. Agents can edit files or run commands by default. For analysis, use `sandbox="read-only"` with `codex_start` or `read_only=true` with other adapters. Tool restrictions and Git worktrees are not OS sandboxes.
+> Jobs can edit files or run commands by default. Use trusted checkouts. For analysis, use `sandbox="read-only"` with `codex_start` or `read_only=true` with the other adapters. Tool restrictions and Git worktrees are not OS sandboxes.
 
 ## Development
 
 [![CI](https://github.com/cwj2001/cli-agents-mcp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/cwj2001/cli-agents-mcp/actions/workflows/ci.yml)
 
-[Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Report a bug or request a feature](https://github.com/cwj2001/cli-agents-mcp/issues/new/choose) · [Report a security issue privately](SECURITY.md)
+[Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Issues](https://github.com/cwj2001/cli-agents-mcp/issues/new/choose) · [Security](SECURITY.md)
 
-GitHub Actions runs the Linux test suite with local CLI fixtures. A separate job installs the wheel in a clean environment and checks all six MCP servers over stdio. Neither job needs model credentials.
-
-<details>
-<summary><strong>Run the tests from a checkout</strong></summary>
-
-In a virtual environment:
-
-```sh
-python -m pip install -e '.[test]'
-python -m pytest -v
-```
-
-If your MCP client uses a separate `uv tool` installation, run `uv tool install --reinstall .` and restart the server after source changes.
-
-</details>
+The [Linux test suite](CONTRIBUTING.md#local-setup) and [installed-wheel checks](CONTRIBUTING.md#packaging-changes) run without model credentials. If your client uses a separate `uv tool` installation, run `uv tool install --reinstall .` after source changes and restart the server.
 
 ## License
 

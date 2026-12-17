@@ -54,6 +54,7 @@ from ..runtime import (
     open_state_root_fd,
     parse_events_ident,
     read_artifact_text,
+    resolve_add_dirs,
     resolve_binary,
     sanitize_utf8_text,
     stat_regular_ident_at,
@@ -65,6 +66,7 @@ from ..runtime import (
     verify_artifact_path_matches_fd,
     verify_path_matches_ident,
     wait_for_leader_exit,
+    wait_for_models,
 )
 from .events import AgyTelemetry
 
@@ -960,7 +962,7 @@ class AgyJobManager:
         task = asyncio.create_task(self._run_short_cli([agy_bin, "models"], env))
         self._model_tasks.add(task)
         try:
-            rc, out_b, err_b = await asyncio.wait_for(task, timeout=20.0)
+            rc, out_b, err_b = await wait_for_models("agy", task)
         finally:
             self._model_tasks.discard(task)
         if rc != 0:
@@ -1042,17 +1044,7 @@ class AgyJobManager:
         else:
             effective_mode = mode
 
-        resolved_add_dirs: list[str] | None = None
-        if add_dirs is not None:
-            resolved_add_dirs = []
-            for item in add_dirs:
-                if not isinstance(item, str) or not item.strip():
-                    raise ValueError("add_dirs entries must be non-empty directory paths.")
-                raw_d = Path(item).expanduser()
-                resolved = raw_d.resolve() if raw_d.is_absolute() else (cwd_path / raw_d).resolve()
-                if not resolved.is_dir():
-                    raise ValueError(f"add_dirs entry does not exist or is not a directory: {resolved}")
-                resolved_add_dirs.append(str(resolved))
+        resolved_add_dirs = resolve_add_dirs(cwd_path, add_dirs)
 
         return cwd_path, clean_model, clean_effort, effective_mode, resolved_add_dirs
 
@@ -1896,7 +1888,11 @@ class AgyJobManager:
                         f"or spool was incomplete/unreadable; inspect raw log at {job.events_path}."
                     )
                 elif exit_code == 0 and not result_failed:
-                    job.state = "done"
+                    if job.telemetry.final_text.strip():
+                        job.state = "done"
+                    else:
+                        job.state = "failed"
+                        job.error = "Antigravity exited without an assistant response."
                 else:
                     job.state = "failed"
                     reason = job.telemetry.error_message or " | ".join(list(job.stderr_tail)[-3:])
@@ -2100,6 +2096,7 @@ class AgyJobManager:
             "conversation_id": meta.get("conversation_id") or tel.get("conversation_id"),
             "kind": meta.get("kind"),
             "state": meta["state"],
+            "terminated": meta.get("terminated"),
             "exit_code": meta.get("exit_code"),
             "model": meta.get("requested_model"),
             "effort": meta.get("requested_effort"),
@@ -2237,6 +2234,7 @@ class AgyJobManager:
                 "conversation_id": meta.get("conversation_id") or tel.get("conversation_id"),
                 "kind": meta.get("kind"),
                 "state": meta["state"],
+                "terminated": meta.get("terminated"),
                 "cwd": meta.get("cwd"),
                 "model": meta.get("requested_model"),
                 "effort": meta.get("requested_effort"),

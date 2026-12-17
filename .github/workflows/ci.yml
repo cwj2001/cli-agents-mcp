@@ -54,6 +54,6 @@ jobs:
           python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .
           python -m venv "$RUNNER_TEMP/smoke"
           "$RUNNER_TEMP/smoke/bin/python" -m pip install "$RUNNER_TEMP"/wheels/*.whl
-      - name: Check installed commands, MCP handshakes and tool discovery
+      - name: Check installed commands, MCP discovery and job lifecycles
         working-directory: ${{ runner.temp }}
         run: ./smoke/bin/python -I "$GITHUB_WORKSPACE/tests/smoke_wheel.py"

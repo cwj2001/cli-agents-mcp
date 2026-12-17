@@ -4,7 +4,7 @@ For a bug or feature, [open an issue](https://github.com/cwj2001/cli-agents-mcp/
 
 ## Local setup
 
-From a checkout on a POSIX system with Python 3.11 or newer:
+From a Linux checkout with Python 3.11 or newer:
 
 ```sh
 python3 -m venv .venv
@@ -12,7 +12,7 @@ python3 -m venv .venv
 python -m pip install -e '.[test]'
 ```
 
-The tests use temporary directories and local CLI fixtures. You do not need an agent subscription, an API key or all six CLIs installed.
+Tests use temporary directories and CLI fixtures, not subscriptions or API keys. The process lifecycle tests require Linux `/proc` and pidfd support. The fallback for systems without pidfds can stop a live direct child but does not offer equivalent descendant cleanup.
 
 ## Making a change
 
@@ -43,7 +43,7 @@ For a new adapter, start with an issue describing the CLI's non-interactive mode
 
 Set the version only in [cli_agents_mcp.__version__](src/cli_agents_mcp/__init__.py). Setuptools reads it when building distributions, and each server reports it during initialization. Record user-facing changes under [Unreleased](CHANGELOG.md#unreleased) until a release is published.
 
-To check the installed commands independently of the source tree, run the following from the checkout in a POSIX shell:
+To test the installed servers, run the following from the checkout. The smoke test launches each wheel entry point over stdio, checks tool discovery and exercises job operations against local CLI fixtures:
 
 ```sh
 (

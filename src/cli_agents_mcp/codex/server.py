@@ -75,7 +75,8 @@ async def codex_start(
     """Start a non-blocking `codex exec --json` job and return job_id immediately.
 
     Pass prompt verbatim (no boilerplate). Use model (e.g. 'gpt-6.2-sol'), reasoning_effort
-    (low/medium/high/xhigh/max/ultra), and sandbox ('read-only' for analysis, 'workspace-write' for edits).
+    (none/minimal/low/medium/high/xhigh/max/ultra where supported), and sandbox
+    ('read-only' for analysis, 'workspace-write' for edits).
     idle_timeout_sec kills only on prolonged silence (0 disables); there is no hard wall-clock timeout.
     """
     return await _get_manager(ctx).start(
@@ -106,7 +107,10 @@ async def codex_review(
     profile: str | None = None,
     idle_timeout_sec: int = DEFAULT_IDLE_TIMEOUT_SEC,
 ) -> dict[str, Any]:
-    """Start a non-blocking read-only `codex exec review` job against uncommitted changes, a base branch, or a commit."""
+    """Start a non-blocking read-only `codex exec review` job.
+
+    Choose at most one of uncommitted=True, base, commit, or prompt. Defaults to uncommitted changes.
+    """
     return await _get_manager(ctx).review(
         cwd=cwd,
         uncommitted=uncommitted,

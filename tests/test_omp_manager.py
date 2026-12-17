@@ -399,7 +399,8 @@ async def test_start_resume_add_dirs_symlinks_readonly_meta_and_orphans(tmp_path
         thinking="xhigh",
         read_only=True,
         profile="workprof",
-        add_dirs=[str(extra_dir)],
+        add_dirs=[extra_dir.name],
+        idle_timeout_sec=45,
     )
     job_id = started["job_id"]
     job_dir = existing_root / job_id
@@ -411,8 +412,12 @@ async def test_start_resume_add_dirs_symlinks_readonly_meta_and_orphans(tmp_path
     assert f"--add-dir {extra_dir}" in res["final_text"]
     assert "--profile workprof" in res["final_text"]
 
+    await mgr.wait(job_id, idle_timeout_sec=0)
+    assert mgr.status(job_id)["idle_timeout_sec"] == 45
+
     # mode="restore" uses non-interactive --resume with default prompt, preserving profile & add_dirs
     restored = await mgr.resume(job_id=job_id, mode="restore")
+    assert restored["idle_timeout_sec"] == 45
     restored_res = await mgr.wait(restored["job_id"])
     assert restored_res["state"] == "done"
     assert "--restore" not in restored_res["final_text"]
@@ -1153,8 +1158,9 @@ async def test_round5_fd_cancel_pidfd_sanitized_helper_pinned_session_replay_and
 
     monkeypatch.setattr(omp_manager_mod, "drain_readers_after_exit", fake_drain_surviving)
     dstate_job = await mgr.start(prompt="surviving child sim", cwd=str(tmp_path))
-    await mgr.wait(dstate_job["job_id"])
-    assert mgr._jobs[dstate_job["job_id"]].terminated is False
+    dstate_result = await mgr.wait(dstate_job["job_id"])
+    assert dstate_result["terminated"] is False
+    assert mgr.status(dstate_job["job_id"])["terminated"] is False
     assert json.loads((state / dstate_job["job_id"] / "meta.json").read_text())["terminated"] is False
     monkeypatch.setattr(omp_manager_mod, "drain_readers_after_exit", real_drain)
     for i in range(3):

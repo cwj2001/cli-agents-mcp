@@ -55,6 +55,7 @@ from ..runtime import (
     parse_events_ident,
     read_artifact_text,
     resolve_binary,
+    restore_hint,
     sanitize_utf8_text,
     stat_regular_ident_at,
     state_id_from_fd,
@@ -66,6 +67,7 @@ from ..runtime import (
     verify_artifact_path_matches_fd,
     verify_path_matches_ident,
     wait_for_leader_exit,
+    wait_for_models,
 )
 from .events import PiTelemetry, extract_final_text, extract_text_from_content
 
@@ -1028,7 +1030,7 @@ class PiJobManager:
         self._model_tasks.add(m_task)
         m_task.add_done_callback(self._model_tasks.discard)
         try:
-            m_rc, m_out, m_err = await m_task
+            m_rc, m_out, m_err = await wait_for_models("pi", m_task)
         except BaseException:
             if not m_task.done():
                 m_task.cancel()
@@ -1847,7 +1849,7 @@ class PiJobManager:
                     job.state = "stalled"
                     job.error = (
                         f"No activity for {idle_sec:.0f}s (idle_timeout_sec={job.idle_timeout_sec}). "
-                        f"Session preserved; call pi_resume(job_id='{job.job_id}', mode='restore') to continue."
+                        + restore_hint("pi", job.job_id, job.telemetry.session_id or job.session_id)
                     )
                     try:
                         job.persist(force=True)
@@ -2001,6 +2003,9 @@ class PiJobManager:
                     job.error = f"pi run ended with stop_reason='{reason}'" + (
                         f": {detail}" if detail else ""
                     )
+                elif exit_code == 0 and not job.telemetry.final_text.strip():
+                    job.state = "failed"
+                    job.error = "Pi exited without an assistant response."
                 elif exit_code == 0:
                     job.state = "done"
                 else:
@@ -2208,6 +2213,7 @@ class PiJobManager:
             "job_id": meta["job_id"],
             "session_id": meta.get("session_id"),
             "state": meta["state"],
+            "terminated": meta.get("terminated"),
             "exit_code": meta.get("exit_code"),
             "model": tel.get("model") or meta.get("requested_model"),
             "provider": tel.get("provider"),
@@ -2349,6 +2355,7 @@ class PiJobManager:
                 "job_id": meta["job_id"],
                 "session_id": meta.get("session_id"),
                 "state": meta["state"],
+                "terminated": meta.get("terminated"),
                 "cwd": meta.get("cwd"),
                 "model": tel.get("model") or meta.get("requested_model"),
                 "provider": tel.get("provider"),
@@ -2489,7 +2496,7 @@ class PiJobManager:
             meta["terminated"] = True
             meta["finished_at"] = time.time()
             meta["idle_sec"] = 0.0
-            meta["error"] = "Orphaned job cancelled by caller. Session preserved for pi_resume."
+            meta["error"] = "Orphaned job cancelled by caller."
         try:
             with open_job_dir_fd(self._root_ref(), job_id, "pi") as dir_fd:
                 if dir_fd is None:
@@ -2629,7 +2636,7 @@ class PiJobManager:
 
         if job.state == "running" and job.exit_code is None:
             job.state = "cancelled"
-            job.error = "Cancelled by caller. Session preserved for pi_resume."
+            job.error = "Cancelled by caller."
             try:
                 job.persist(force=True)
             except OSError:
@@ -2672,7 +2679,7 @@ class PiJobManager:
             for job in active:
                 if job.state == "running" and not job.terminated and job.exit_code is None:
                     job.state = "cancelled"
-                    job.error = "MCP server shut down while job was running. Session preserved for pi_resume."
+                    job.error = "MCP server shut down while job was running."
                     try:
                         job.persist(force=True)
                     except OSError:

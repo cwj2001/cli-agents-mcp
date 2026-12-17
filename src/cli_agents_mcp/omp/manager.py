@@ -53,7 +53,9 @@ from ..runtime import (
     open_state_root_fd,
     parse_events_ident,
     read_artifact_text,
+    resolve_add_dirs,
     resolve_binary,
+    restore_hint,
     sanitize_utf8_text,
     stat_regular_ident_at,
     state_id_from_fd,
@@ -65,6 +67,7 @@ from ..runtime import (
     verify_artifact_path_matches_fd,
     verify_path_matches_ident,
     wait_for_leader_exit,
+    wait_for_models,
 )
 from .events import OmpTelemetry, extract_final_text, extract_text_from_content
 
@@ -937,7 +940,9 @@ class OmpJobManager:
             self._model_tasks.add(t)
             t.add_done_callback(self._model_tasks.discard)
         try:
-            (m_rc, m_out, m_err), (c_rc, c_out, _) = await asyncio.gather(m_task, c_task)
+            (m_rc, m_out, m_err), (c_rc, c_out, _) = await wait_for_models(
+                "omp", asyncio.gather(m_task, c_task)
+            )
         except BaseException:
             for t in (m_task, c_task):
                 if not t.done():
@@ -1117,6 +1122,7 @@ class OmpJobManager:
             tools=tools,
         )
 
+        norm_add_dirs = resolve_add_dirs(cwd_path, add_dirs)
         omp_bin = self._omp_bin()
         job_id = f"omp-{uuid.uuid4().hex[:16]}"
         session_id = str(uuid.uuid4())
@@ -1128,7 +1134,6 @@ class OmpJobManager:
             job_dir, session_dir, job_dir_fd, session_fd = self._create_job_dirs(
                 job_id, create_session=True
             )
-            norm_add_dirs = list(add_dirs) if add_dirs else None
             pinned_session_arg: str | Path = (
                 f"/proc/self/fd/{session_fd}"
                 if (session_fd is not None and supports_proc_self_fd())
@@ -1227,10 +1232,6 @@ class OmpJobManager:
         eff_tools = prior.get("tools")
         eff_service_tier = prior.get("service_tier")
         eff_profile = prior.get("profile")
-        raw_add_dirs = prior.get("add_dirs")
-        eff_add_dirs = (
-            [str(d) for d in raw_add_dirs] if isinstance(raw_add_dirs, list) and raw_add_dirs else None
-        )
         eff_idle = (
             idle_timeout_sec
             if idle_timeout_sec is not None
@@ -1246,6 +1247,7 @@ class OmpJobManager:
             read_only=eff_read_only,
             tools=eff_tools,
         )
+        eff_add_dirs = resolve_add_dirs(cwd_path, prior.get("add_dirs"))
 
         # Acquire cross-process flock BEFORE any await so neither same-server nor multi-server calls can race.
         if not self._reservations.try_acquire(session_id):
@@ -1412,7 +1414,9 @@ class OmpJobManager:
                 proc=proc,
             )
             job_dir_fd = None  # Ownership transferred to OmpJob
-            job.telemetry.session_id = session_id
+            # The reserved ID is not evidence that a new CLI session was created.
+            if parent_job_id:
+                job.telemetry.session_id = session_id
             self._jobs[job_id] = job
             job.persist(force=True)
             job.supervisor_task = asyncio.create_task(self._supervise_job(job, prompt=prompt))
@@ -1744,7 +1748,7 @@ class OmpJobManager:
                     job.state = "stalled"
                     job.error = (
                         f"No activity for {idle_sec:.0f}s (idle_timeout_sec={job.idle_timeout_sec}). "
-                        f"Session preserved; call omp_resume(job_id='{job.job_id}', mode='restore') to continue."
+                        + restore_hint("omp", job.job_id, job.telemetry.session_id)
                     )
                     try:
                         job.persist(force=True)
@@ -1888,13 +1892,24 @@ class OmpJobManager:
                         f"Final assistant response exceeded replay limit ({MAX_REPLAY_MATCH_LINE_BYTES} bytes) "
                         f"or spool was incomplete/unreadable; inspect raw log at {job.events_path}."
                     )
-                elif exit_code == 0 and (job.telemetry.is_terminal or bool(job.telemetry.final_text)):
-                    job.state = "done"
                 elif exit_code == 3 and job.max_cost_usd is not None:
                     job.state = "cost_limit"
                     job.error = f"Stopped by omp --max-cost={job.max_cost_usd} USD (exit 3)."
                 elif exit_code == 0:
-                    job.state = "done"
+                    # A large agent_end may only be available through replay.
+                    finished = (
+                        job.telemetry.is_terminal
+                        or job.telemetry.phase == "turn_end"
+                        or oversized_agent_end_after_final_text
+                    )
+                    if job.telemetry.stop_reason in ("error", "aborted"):
+                        job.state = "failed"
+                        job.error = f"OMP stopped with stopReason={job.telemetry.stop_reason}."
+                    elif not finished or not job.telemetry.final_text.strip():
+                        job.state = "failed"
+                        job.error = "OMP exited without a complete assistant response."
+                    else:
+                        job.state = "done"
                 else:
                     job.state = "failed"
                     tail = " | ".join(list(job.stderr_tail)[-3:])
@@ -2101,6 +2116,7 @@ class OmpJobManager:
             "job_id": meta["job_id"],
             "session_id": meta["session_id"],
             "state": meta["state"],
+            "terminated": meta.get("terminated"),
             "exit_code": meta.get("exit_code"),
             "model": tel.get("model") or meta.get("requested_model"),
             "provider": tel.get("provider"),
@@ -2137,7 +2153,8 @@ class OmpJobManager:
             if idle_timeout_sec is not None:
                 if idle_timeout_sec < 0:
                     raise ValueError("idle_timeout_sec must be >= 0.")
-                job.idle_timeout_sec = idle_timeout_sec
+                if not job.done_event.is_set():
+                    job.idle_timeout_sec = idle_timeout_sec
             if progress_cb is not None and not job.done_event.is_set():
                 job.progress_callbacks.append(progress_cb)
             try:
@@ -2241,6 +2258,7 @@ class OmpJobManager:
                 "job_id": meta["job_id"],
                 "session_id": meta["session_id"],
                 "state": meta["state"],
+                "terminated": meta.get("terminated"),
                 "cwd": meta.get("cwd"),
                 "model": tel.get("model") or meta.get("requested_model"),
                 "provider": tel.get("provider"),
@@ -2380,7 +2398,7 @@ class OmpJobManager:
             meta["terminated"] = True
             meta["finished_at"] = time.time()
             meta["idle_sec"] = 0.0
-            meta["error"] = "Orphaned job cancelled by caller. Session preserved for omp_resume."
+            meta["error"] = "Orphaned job cancelled by caller."
         try:
             with open_job_dir_fd(self._root_ref(), job_id, "omp") as dir_fd:
                 if dir_fd is None:
@@ -2523,7 +2541,7 @@ class OmpJobManager:
 
         if job.state == "running" and job.exit_code is None:
             job.state = "cancelled"
-            job.error = "Cancelled by caller. Session preserved for omp_resume."
+            job.error = "Cancelled by caller."
             try:
                 job.persist(force=True)
             except OSError:
@@ -2566,7 +2584,7 @@ class OmpJobManager:
             for job in active:
                 if job.state == "running" and not job.terminated and job.exit_code is None:
                     job.state = "cancelled"
-                    job.error = "MCP server shut down while job was running. Session preserved for omp_resume."
+                    job.error = "MCP server shut down while job was running."
                     try:
                         job.persist(force=True)
                     except OSError:
