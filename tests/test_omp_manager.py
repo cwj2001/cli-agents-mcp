@@ -373,6 +373,25 @@ def test_symlink_launcher_preserved_and_dot_never_prepended(
     assert str(bin_dir) in parts
 
 
+def test_build_child_env_strips_herdr_pane_vars(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setenv("HERDR_SOCKET_PATH", "/tmp/herdr.sock")
+    monkeypatch.setenv("HERDR_PANE_ID", "w1:p1")
+    monkeypatch.setenv("HERDR_TAB_ID", "w1:t1")
+    monkeypatch.setenv("HERDR_WORKSPACE_ID", "w1")
+    monkeypatch.setenv("herdr_custom", "lower")
+    monkeypatch.setenv("CLI_AGENTS_MCP_KEEP_TEST", "keep")
+
+    env = build_child_env()
+    for key in env:
+        assert not key.upper().startswith("HERDR_"), f"unexpected leaked env var: {key}"
+    assert env["CLI_AGENTS_MCP_KEEP_TEST"] == "keep"
+
+    explicit = build_child_env(extra_env={"HERDR_EXPLICIT": "ok"})
+    assert explicit["HERDR_EXPLICIT"] == "ok"
+    assert "HERDR_PANE_ID" not in explicit
+
+
 @pytest.mark.asyncio
 async def test_start_resume_add_dirs_symlinks_readonly_meta_and_orphans(tmp_path: Path) -> None:
     fake = _make_fake_omp(tmp_path)

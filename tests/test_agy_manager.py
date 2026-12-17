@@ -96,6 +96,9 @@ elif "MODE=ECHO_CALL_CHAIN" in prompt:
         + "|MAX_DEPTH="
         + os.environ.get("CLI_AGENTS_MCP_MAX_DEPTH", "")
     )
+elif "MODE=ECHO_HERDR_ENV" in prompt:
+    leaked = sorted(k for k in os.environ if k.upper().startswith("HERDR_"))
+    final = "HERDR_KEYS=" + ",".join(leaked) + "|KEEP=" + os.environ.get("AGY_KEEP_TEST", "")
 else:
     emit({{"event": "step_update", "step_update": {{"conversation_id": conv_id, "step_index": 1, "state": "DONE", "step_type": "tool", "tool_name": "write_to_file", "duration_seconds": 0.2, "tool_info": {{"name": "write_to_file", "parameters": {{"Path": "out.py"}}}}}}}})
     final = "AGY_OK:" + prompt + "|ARGV:" + " ".join(args)
@@ -618,3 +621,28 @@ async def test_agy_replay_oversized_readonly_recovery_truncation_orphans_and_ide
 
     await fresh.shutdown()
     await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_agy_child_process_strips_herdr_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _make_fake_agy(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    monkeypatch.setenv("HERDR_ENV", "1")
+    monkeypatch.setenv("HERDR_SOCKET_PATH", "/tmp/herdr.sock")
+    monkeypatch.setenv("HERDR_PANE_ID", "w1M:p1")
+    monkeypatch.setenv("HERDR_TAB_ID", "w1M:t1")
+    monkeypatch.setenv("HERDR_WORKSPACE_ID", "w1M")
+    monkeypatch.setenv("AGY_KEEP_TEST", "present")
+
+    mgr = AgyJobManager(state_dir=tmp_path / "state", agy_bin=str(fake))
+    try:
+        started = await mgr.start(prompt="MODE=ECHO_HERDR_ENV", cwd=str(repo))
+        done = await mgr.wait(started["job_id"])
+        assert done["state"] == "done"
+        assert done["final_text"] == "HERDR_KEYS=|KEEP=present"
+    finally:
+        await mgr.shutdown()
