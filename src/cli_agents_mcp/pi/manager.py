@@ -2003,9 +2003,14 @@ class PiJobManager:
                     job.error = f"pi run ended with stop_reason='{reason}'" + (
                         f": {detail}" if detail else ""
                     )
-                elif exit_code == 0 and not job.telemetry.final_text.strip():
+                elif exit_code == 0 and (
+                    not job.telemetry.final_text.strip()
+                    or job.telemetry.will_retry
+                    or job.telemetry.stop_reason in ("toolUse", "tool_use")
+                    or not (job.telemetry.is_settled or job.telemetry.phase == "finishing")
+                ):
                     job.state = "failed"
-                    job.error = "Pi exited without an assistant response."
+                    job.error = "Pi exited without a complete assistant response."
                 elif exit_code == 0:
                     job.state = "done"
                 else:
@@ -2192,7 +2197,8 @@ class PiJobManager:
                         meta["state"] = "failed"
                         meta["error"] = (
                             meta.get("error")
-                            or "Process is no longer alive (server may have restarted). Use pi_resume(mode='restore')."
+                            or "Process is no longer alive (server may have restarted). "
+                            + restore_hint("pi", job_id, meta.get("session_id") or meta.get("telemetry", {}).get("session_id"))
                         )
                     meta["terminated"] = True
                     meta["idle_sec"] = 0.0

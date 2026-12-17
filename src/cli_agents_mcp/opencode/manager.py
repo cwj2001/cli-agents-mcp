@@ -2118,11 +2118,11 @@ class OpencodeJobManager:
                         f"or spool was incomplete/unreadable; inspect raw log at {job.events_path}."
                     )
                 elif exit_code == 0 and job.telemetry.phase != "failed":
-                    if job.telemetry.final_text.strip():
+                    if job.telemetry.phase == "finished" and job.telemetry.final_text:
                         job.state = "done"
                     else:
                         job.state = "failed"
-                        job.error = "OpenCode exited without an assistant response."
+                        job.error = "OpenCode exited without a complete assistant response."
                 else:
                     job.state = "failed"
                     reason = job.telemetry.error_message or " | ".join(list(job.stderr_tail)[-3:])

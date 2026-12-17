@@ -85,24 +85,17 @@ Run `pwd` in the checkout. Give your client that absolute path and ask:
 
 > Use the connected agent in read-only mode to list the server commands from `pyproject.toml`. Wait for the result and show me the commands.
 
-<details>
-<summary><strong>Calling tools directly?</strong></summary>
-
-Use `codex_start` with the arguments below, replacing `/path/to/checkout` with the path from `pwd`. For `pi_start`, replace `"sandbox": "read-only"` with `"read_only": true`.
+The answer should list the six commands below. If you call tools directly, use these `codex_start` arguments when the server starts in this checkout. Otherwise, replace `.` with the path from `pwd`.
 
 ```json
 {
-  "cwd": "/path/to/checkout",
+  "cwd": ".",
   "sandbox": "read-only",
   "prompt": "List pyproject.toml scripts."
 }
 ```
 
-Pass the returned `job_id` to `codex_wait` or `pi_wait` on the **same server**. A relative `cwd` resolves from the server's working directory, which may differ from the project open in your editor.
-
-</details>
-
-Expect `state: done` and six commands in `final_text`. If the server fails to start or the job fails, see [troubleshooting](docs/client-configuration.md#troubleshooting).
+For `pi_start`, replace `"sandbox": "read-only"` with `"read_only": true`. Pass the returned `job_id` to `codex_wait` or `pi_wait` on the **same server**. Check for `state: done` and the command list in `final_text`. If either call fails, see [troubleshooting](docs/client-configuration.md#troubleshooting).
 
 ## Choosing an Agent CLI
 

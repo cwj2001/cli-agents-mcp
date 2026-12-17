@@ -98,6 +98,8 @@ class CodexTelemetry:
         if ev_type == "turn.started":
             self.turns += 1
             self.turn_completed = False
+            self.final_text = ""
+            self.last_text_preview = ""
             self.phase = "turn_start"
             msg = f"turn {self.turns} started"
             self._record_event(elapsed, msg)

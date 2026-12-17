@@ -22,7 +22,7 @@ Discovery describes configuration, not guaranteed access. Check the selected mod
 ## Execution constraints
 
 - **Diff review:** `codex_review` accepts at most one of `uncommitted=true`, `base`, `commit` or a custom `prompt`. With none, it reviews uncommitted changes. For custom instructions and a specific diff together, describe both in the prompt alone.
-- **Tool limits:** Omit explicit `tools` when using `read_only` with Claude Code, Pi or OMP. Claude Code also rejects `allowed_tools` in this mode. Antigravity's read-only settings restrict built-in actions but do not disable user hooks.
+- **Tool limits:** Omit explicit `tools` when using `read_only` with Claude Code, Pi or OMP. For Claude Code also omit `allowed_tools` and `permission_mode`; the adapter selects `plan`. Antigravity's read-only settings restrict built-in actions but do not disable user hooks.
 
 - **Read-only:** Use `codex_review` for a diff or `codex_start(sandbox="read-only")` for general analysis. On the other five adapters, set `read_only=True`. For example, an OpenCode attachment review needs `files` **and** `read_only=True`: `files` alone leaves automatic approval on by default.
 - **Parallel writes:** `codex_start`, `claude_start` and `opencode_start` accept `worktree=True`. A worktree separates edits; it does not restrict permissions. In a shared checkout, serialize overlapping changes. `add_dirs` must point to existing directories; relative paths resolve against `cwd`.

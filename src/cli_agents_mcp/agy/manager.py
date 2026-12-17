@@ -202,7 +202,6 @@ def _recover_text_from_agy_events_open_file(fobj: IO[bytes]) -> tuple[str, bool,
     Returns (last_text, skipped_oversized_after_last_text, read_error).
     """
     last_text = ""
-    last_step_idx: int | None = None
     skipped_oversized_after_last = False
     read_error = False
 
@@ -225,32 +224,18 @@ def _recover_text_from_agy_events_open_file(fobj: IO[bytes]) -> tuple[str, bool,
         on_oversized_match=on_oversized_match,
         on_read_error=on_read_error,
     ):
-        ev_name = ev.get("event")
-        if ev_name == "result":
+        # Only an authoritative result may replace streamed progress after replay.
+        if ev.get("event") == "result":
             res = ev.get("result")
-            if isinstance(res, dict):
+            last_text = ""
+            if isinstance(res, dict) and not res.get("error") and res.get("status") == "SUCCESS":
                 resp = res.get("response")
                 if isinstance(resp, str) and resp.strip():
                     last_text = sanitize_utf8_text(resp).strip()
-                    last_step_idx = None
-                    skipped_oversized_after_last = False
-        elif ev_name == "step_update":
-            su = ev.get("step_update")
-            if isinstance(su, dict) and str(su.get("step_type") or "").lower() == "agent_response":
-                delta = su.get("text_delta")
-                if isinstance(delta, str) and delta:
-                    clean = sanitize_utf8_text(delta)
-                    idx_raw = su.get("step_index")
-                    idx = idx_raw if isinstance(idx_raw, int) and not isinstance(idx_raw, bool) else -1
-                    if idx >= 0 and idx == last_step_idx:
-                        last_text += clean
-                    else:
-                        last_text = clean
-                        last_step_idx = idx if idx >= 0 else None
                     skipped_oversized_after_last = False
     if read_error:
         return "", skipped_oversized_after_last, True
-    return last_text.strip(), skipped_oversized_after_last, False
+    return last_text, skipped_oversized_after_last, False
 
 
 def _open_events_for_replay(
@@ -1888,11 +1873,13 @@ class AgyJobManager:
                         f"or spool was incomplete/unreadable; inspect raw log at {job.events_path}."
                     )
                 elif exit_code == 0 and not result_failed:
-                    if job.telemetry.final_text.strip():
+                    if job.telemetry.final_text and (
+                        job.telemetry.phase == "finished" or oversized_after_final_text
+                    ):
                         job.state = "done"
                     else:
                         job.state = "failed"
-                        job.error = "Antigravity exited without an assistant response."
+                        job.error = "Antigravity exited without a complete result."
                 else:
                     job.state = "failed"
                     reason = job.telemetry.error_message or " | ".join(list(job.stderr_tail)[-3:])

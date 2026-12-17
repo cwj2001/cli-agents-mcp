@@ -74,7 +74,7 @@ from .events import CodexTelemetry
 VALID_REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 VALID_SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access")
 CODEX_THREAD_NEEDLES = (b'"thread.started"',)
-CODEX_TEXT_NEEDLES = (b'"item.completed"',)
+CODEX_TEXT_NEEDLES = (b'"item.completed"', b'"turn.started"')
 CODEX_AGENT_MESSAGE_NEEDLES = (
     b'"type":"agent_message"',
     b'"type": "agent_message"',
@@ -196,7 +196,10 @@ def _recover_text_from_codex_events_open_file(fobj: IO[bytes]) -> tuple[str, boo
         on_oversized_match=on_oversized_match,
         on_read_error=on_read_error,
     ):
-        if ev.get("type") == "item.completed":
+        if ev.get("type") == "turn.started":
+            last_text = ""
+            skipped_oversized_after_last = False
+        elif ev.get("type") == "item.completed":
             item = ev.get("item")
             if isinstance(item, dict) and item.get("type") == "agent_message":
                 txt = item.get("text")
@@ -1511,7 +1514,9 @@ class CodexJobManager:
                     milestone = job.telemetry.apply_event(
                         ev, now=time.time(), started_at=job.started_at
                     )
-                    if ev.get("type") == "item.completed":
+                    if ev.get("type") == "turn.started":
+                        oversized_after_final_text = False
+                    elif ev.get("type") == "item.completed":
                         item = ev.get("item")
                         if (
                             isinstance(item, dict)

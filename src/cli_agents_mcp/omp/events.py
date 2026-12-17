@@ -242,6 +242,12 @@ class OmpTelemetry:
                 self.session_id = sanitize_utf8_text(sid)
             return None
 
+        if ev_type in ("agent_start", "turn_start"):
+            self.is_terminal = False
+            self.final_text = ""
+            self.last_text_preview = ""
+            self.stop_reason = None
+
         if ev_type == "agent_start":
             self.phase = "starting"
             self._record_event(elapsed, "agent_start")

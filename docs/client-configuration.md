@@ -84,7 +84,7 @@ The versions below are **observations, not minimum requirements**. On 2026-12-17
 
 - **Real CLI checks** confirm the installed versions and advertised options. They do not establish that an authenticated job, a particular model or every flag combination works.
 - **Fixture tests** exercise command construction, event parsing and job handling using simulated CLI output.
-- **Wheel smoke tests** call the installed MCP servers over stdio. They check server identity, version and tool discovery, then start, inspect, wait for, resume and cancel jobs using local CLI fixtures. They do not contact model providers.
+- **Wheel smoke tests** call all 37 tools on the installed servers over stdio. They check model discovery, the job lifecycle, Codex review and invalid arguments using local CLI fixtures, without contacting model providers.
 
 If an upgrade breaks a workflow, compare the relevant command's help with this table and [report the version and affected tool](https://github.com/cwj2001/cli-agents-mcp/issues/new/choose) with a redacted error.
 

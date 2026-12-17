@@ -16,7 +16,10 @@ async def call(client: Client, name: str, **args):
 
 async def ask(agent: str, prompt: str, started: asyncio.Barrier, **options) -> None:
     # The SDK inherits PATH but does not forward proxy settings by default.
-    env = {k: v for k, v in os.environ.items() if k.lower() in {"http_proxy", "https_proxy", "no_proxy"}}
+    env = {k: v for k, v in os.environ.items() if k.lower() in {"http_proxy", "https_proxy", "no_proxy", "all_proxy"}}
+    config_dir = {"codex": "CODEX_HOME", "pi": "PI_CODING_AGENT_DIR"}[agent]
+    if config_dir in os.environ:
+        env[config_dir] = os.environ[config_dir]
     server = StdioServerParameters(command=f"{agent}-mcp", env=env)
     async with Client(server) as client:
         job = await call(client, f"{agent}_start", cwd=str(Path.cwd()), prompt=prompt, **options)

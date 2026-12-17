@@ -11,6 +11,7 @@ from cli_agents_mcp import runtime
 from cli_agents_mcp.agy.manager import AgyJobManager
 from cli_agents_mcp.claude.manager import ClaudeJobManager
 from cli_agents_mcp.codex.manager import CodexJobManager
+from cli_agents_mcp.omp import manager as omp_manager
 from cli_agents_mcp.omp.manager import OmpJobManager
 from cli_agents_mcp.opencode.manager import OpencodeJobManager
 from cli_agents_mcp.pi.manager import PiJobManager
@@ -50,26 +51,83 @@ async def test_zero_exit_without_a_result_is_not_success(tmp_path, cli, output):
         await mgr.shutdown()
 
 
-@pytest.mark.parametrize("cli", ["codex", "omp"])
-async def test_incomplete_turn_is_not_a_finished_answer(tmp_path, cli):
-    if cli == "codex":
-        events = [
-            {"type": "turn.started"},
-            {"type": "item.completed", "item": {"type": "agent_message", "text": "Checking the files"}},
-        ]
-    else:
-        events = [
-            {"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Checking"}]}},
-            {"type": "agent_end", "isTerminal": False},
-        ]
+async def run_events(tmp_path, cli, events):
     stream = "\n".join(json.dumps(event) for event in events)
     mgr = local_manager(cli, tmp_path, f"import sys; sys.stdin.read(); print({stream!r})")
     try:
         handle = await mgr.start(cwd=str(tmp_path), prompt="Finish the review")
-        result = await mgr.wait(handle["job_id"])
-        assert result["state"] == "failed" and result["error"]
+        return await mgr.wait(handle["job_id"])
     finally:
         await mgr.shutdown()
+
+
+ASSISTANT = {"role": "assistant", "content": [{"type": "text", "text": "Checking the files"}]}
+CODEX_MESSAGE = {"type": "item.completed", "item": {"type": "agent_message", "text": "Checking"}}
+OPENCODE_TEXT = {"type": "text", "part": {"text": "Checking"}}
+
+
+@pytest.mark.parametrize(
+    ("cli", "events"),
+    [
+        ("codex", [{"type": "turn.started"}, CODEX_MESSAGE]),
+        ("omp", [{"type": "message_end", "message": ASSISTANT}, {"type": "agent_end", "isTerminal": False}]),
+        ("omp", [{"type": "message_end", "message": dict(ASSISTANT, stopReason="toolUse")}, {"type": "turn_end"}]),
+        ("omp", [{"type": "agent_end", "messages": [ASSISTANT]}, {"type": "turn_start"}]),
+        ("pi", [{"type": "message_end", "message": ASSISTANT}]),
+        ("pi", [{"type": "message_end", "message": ASSISTANT}, {"type": "agent_end", "willRetry": True}]),
+        ("opencode", [OPENCODE_TEXT]),
+        ("opencode", [OPENCODE_TEXT, {"type": "step_finish", "part": {"reason": "tool-calls"}}]),
+        ("claude", [{"type": "assistant", "message": ASSISTANT}]),
+        ("agy", [{"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "Checking"}}]),
+    ],
+)
+async def test_incomplete_turn_is_not_a_finished_answer(tmp_path, cli, events):
+    result = await run_events(tmp_path, cli, events)
+    assert result["exit_code"] == 0
+    assert result["state"] == "failed" and result["error"]
+
+
+async def test_codex_no_previous_answer_on_empty_final_turn(tmp_path):
+    result = await run_events(tmp_path, "codex", [
+        {"type": "turn.started"}, CODEX_MESSAGE, {"type": "turn.completed"},
+        {"type": "turn.started"}, {"type": "turn.completed"},
+    ])
+    assert result["state"] == "failed"
+    assert not result["final_text"]
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+async def test_omp_replayed_end_checks_terminal_flag_after_large_payload(tmp_path, monkeypatch, terminal):
+    monkeypatch.setattr(omp_manager, "DEFAULT_STREAM_LIMIT", 2048)
+    messages = [{"role": "user", "content": "x" * 8192}, ASSISTANT]
+    result = await run_events(tmp_path, "omp", [{"type": "agent_end", "messages": messages, "isTerminal": terminal}])
+    assert result["state"] == ("done" if terminal else "failed")
+    if terminal:
+        assert result["final_text"] == "Checking the files"
+
+
+@pytest.mark.parametrize("cli", ["claude", "omp", "pi"])
+async def test_restart_without_session_does_not_offer_restore(tmp_path, cli):
+    mgr = local_manager(cli, tmp_path, "import sys; sys.stdin.read()")
+    try:
+        job = await mgr.start(cwd=str(tmp_path), prompt="Inspect")
+        await mgr.wait(job["job_id"])
+    finally:
+        await mgr.shutdown()
+    # Simulate the last durable snapshot before an abrupt server exit.
+    meta_file = tmp_path / "jobs" / job["job_id"] / "meta.json"
+    meta = json.loads(meta_file.read_text())
+    meta.update(state="running", finished_at=None, terminated=False, owner_pid=99999999, error=None)
+    meta_file.write_text(json.dumps(meta))
+    recovered = local_manager(cli, tmp_path, "raise SystemExit(1)")
+    try:
+        status = recovered.status(job["job_id"])
+        assert status["state"] == "failed"
+        assert status["session_id"] is None
+        assert f"{cli}_resume" not in status["error"]
+        assert "start a new job" in status["error"]
+    finally:
+        await recovered.shutdown()
 
 
 @pytest.mark.parametrize("cli", ["claude", "pi", "omp"])
@@ -79,6 +137,7 @@ async def test_stall_before_session_start_does_not_promise_recovery(tmp_path, cl
         handle = await mgr.start(cwd=str(tmp_path), prompt="Inspect", idle_timeout_sec=1)
         result = await asyncio.wait_for(mgr.wait(handle["job_id"]), timeout=8)
         assert result["state"] == "stalled"
+        assert result["session_id"] is None
         assert f"{cli}_resume" not in result["error"]
         assert "start a new job" in result["error"]
     finally:

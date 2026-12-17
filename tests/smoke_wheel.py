@@ -17,6 +17,23 @@ async def check_lifecycle(client: Client, cli: str, cwd: str) -> None:
         assert result.structured_content is not None
         return result.structured_content
 
+    catalog = await call("models")
+    if cli in {"codex", "claude"}:
+        assert catalog["configured"]["model"] == "demo"
+    elif cli == "agy":
+        assert catalog["models"][0]["id"] == "demo", catalog
+    else:
+        assert catalog["models"][0]["selector"] == "example/demo", catalog
+
+    if cli == "codex":
+        review = await call("review", cwd=cwd, uncommitted=True)
+        report = await call("wait", job_id=review["job_id"])
+        assert report["state"] == "done" and report["final_text"].endswith(": reviewed changes")
+        invalid = await client.call_tool("codex_review", {"cwd": cwd, "uncommitted": True, "base": "main"})
+        # The SDK redacts exception details. A rejected request must not create a job.
+        assert invalid.is_error, invalid
+        assert [job["job_id"] for job in (await call("status"))["jobs"]] == [review["job_id"]]
+
     options = {"sandbox": "read-only"} if cli == "codex" else {"read_only": True}
     started = await call("start", cwd=cwd, prompt="first", **options)
     first = await call("wait", job_id=started["job_id"])
@@ -24,7 +41,9 @@ async def check_lifecycle(client: Client, cli: str, cwd: str) -> None:
     key = {"codex": "thread_id", "agy": "conversation_id"}.get(cli, "session_id")
     sid = first[key]
     assert sid and first["final_text"] == f"{sid}: first"
-    assert (await call("status", job_id=first["job_id"]))["state"] == "done"
+    status = await call("status", job_id=first["job_id"])
+    assert status["state"] == "done" and status["terminated"]
+    assert any(job["job_id"] == first["job_id"] and job["state"] == "done" for job in (await call("status"))["jobs"])
 
     follow_up = await call("resume", job_id=first["job_id"], prompt="second")
     assert follow_up["job_id"] != first["job_id"]
@@ -52,11 +71,14 @@ async def main() -> None:
             binary = Path(home) / cli
             binary.write_text(f"#!{sys.executable}\n{fixture}", encoding="utf-8")
             binary.chmod(0o700)
-            server = StdioServerParameters(
-                command=str(scripts / name),
-                cwd=home,
-                env={"HOME": home, "PATH": home, f"{cli.upper()}_BIN": str(binary)},
-            )
+            env = {"HOME": home, "PATH": home, f"{cli.upper()}_BIN": str(binary)}
+            if cli == "codex":
+                env["CODEX_HOME"] = home
+                (Path(home) / "config.toml").write_text('model = "demo"\n', encoding="utf-8")
+            elif cli == "claude":
+                env["CLAUDE_CONFIG_DIR"] = home
+                (Path(home) / "settings.json").write_text('{"model": "demo"}', encoding="utf-8")
+            server = StdioServerParameters(command=str(scripts / name), cwd=home, env=env)
             # Use initialize so the server must return its name and version.
             async with asyncio.timeout(30), Client(server, mode="legacy") as client:
                 info = client.server_info

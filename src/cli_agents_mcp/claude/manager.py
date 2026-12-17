@@ -209,6 +209,8 @@ def _recover_text_from_claude_events_open_file(fobj: IO[bytes]) -> tuple[str, bo
         if ev_type == "result":
             subtype = str(ev.get("subtype") or "")
             is_err = bool(ev.get("is_error")) or subtype.startswith("error_")
+            # An intermediate assistant message cannot stand in for a failed result.
+            last_text = ""
             res_text = ev.get("result")
             if not is_err and isinstance(res_text, str) and res_text.strip():
                 last_text = sanitize_utf8_text(res_text).strip()
@@ -1796,9 +1798,12 @@ class ClaudeJobManager:
                     )
                     tag = subtype or "is_error"
                     job.error = f"claude run failed ({tag})" + (f": {detail}" if detail else "")
-                elif exit_code == 0 and not job.telemetry.final_text.strip():
+                elif exit_code == 0 and (
+                    not job.telemetry.final_text.strip()
+                    or (job.telemetry.phase != "finished" and not oversized_result_after_final_text)
+                ):
                     job.state = "failed"
-                    job.error = "Claude exited without an assistant response."
+                    job.error = "Claude exited without a complete result."
                 elif exit_code == 0:
                     job.state = "done"
                 else:
@@ -1985,7 +1990,8 @@ class ClaudeJobManager:
                         meta["state"] = "failed"
                         meta["error"] = (
                             meta.get("error")
-                            or "Process is no longer alive (server may have restarted). Use claude_resume(mode='restore')."
+                            or "Process is no longer alive (server may have restarted). "
+                            + restore_hint("claude", job_id, meta.get("session_id") or meta.get("telemetry", {}).get("session_id"))
                         )
                     meta["terminated"] = True
                     meta["idle_sec"] = 0.0
